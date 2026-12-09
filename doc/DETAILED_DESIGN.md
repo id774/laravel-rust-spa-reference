@@ -869,6 +869,7 @@ configuration variable is supported in Laravel Rust.
 | `APP_ENV`, `APP_DEBUG` | Production runtime environment and debug disabled in both runnable profiles |
 | `APP_KEY` | Valid generated framework encryption key, persisted outside the repository |
 | `APP_URL` | `http://127.0.0.1:8000` in demo. Explicit canonical HTTPS origin in deployment |
+| `REFERENCE_TRUSTED_PROXIES` | Required in deployment, a comma-separated list of one or more ingress peer IP addresses. Unset or empty in demo. See the validation rules below |
 | `DB_CONNECTION`, `DATABASE_URL` | `postgres`, explicit connection URL with external credentials |
 | `SESSION_DRIVER`, `SESSION_LIFETIME`, `SESSION_ENCRYPT` | `database`, `120`, `true` |
 | `SESSION_SECURE_COOKIE`, `SESSION_SAME_SITE` | Secure enabled in deployment, disabled only for loopback demo, `lax` in both |
@@ -880,6 +881,20 @@ configuration variable is supported in Laravel Rust.
 | `REFERENCE_SMTP_HOST`, `REFERENCE_SMTP_PORT`, `REFERENCE_SMTP_TLS` | Required in deployment, TLS mode as in section 9.5 |
 | `REFERENCE_SMTP_USERNAME`, `REFERENCE_SMTP_PASSWORD` | Optional pair in deployment, never present in demo |
 | `REFERENCE_REMINDER_AFTER_SECONDS` | Positive integer, default 86400 in deployment and 60 in demo |
+
+Read `REFERENCE_TRUSTED_PROXIES` once through typed application configuration.
+In deployment, split the value at commas, trim surrounding whitespace from each
+entry, and require a nonempty list of literal IPv4 or IPv6 addresses identifying
+the ingress peers as seen by the web process. Reject an empty entry, a wildcard,
+a CIDR range, a hostname, a port, or an invalid IP address. Reject unspecified
+addresses. Normalize each address and accept repeated addresses as one entry.
+The operator supplies the actual ingress peer addresses for the deployment. Do
+not hardcode a network address or infer trust from the request or an environment
+provider. In demo, accept an unset or whitespace-only value and use an empty
+trust list. Reject any nonempty value in demo. An invalid or missing required
+value fails startup and `reference:check` with a safe diagnostic and a nonzero
+exit status. Do not fall back to trusting all peers or silently ignore an
+invalid entry.
 
 Use the fixed retry, lease, cleanup, request-size, page-size, and scheduler
 policies specified in the respective sections. The runtime definitions configure
@@ -920,6 +935,17 @@ forwarding headers with its own connection information. The web process must not
 trust forwarding information from other peers. The demo does not trust forwarded
 addresses. The database and private storage are not public endpoints. No
 independent asset development server runs in the deployed composition.
+
+Configure the native Laravel Rust proxy trust mechanism with the validated list
+from section 10.1 before request middleware runs. Explicitly configure an empty
+list in demo, rather than relying on platform-specific default trust. Use the
+validated addresses in deployment. Treat a proxy configuration error as a
+startup failure. The ingress must be the only peer permitted to reach the web
+endpoint in deployment. The deployment operator configures this access boundary
+and provides the actual peer addresses. When an ingress address changes, update
+the external configuration and restart the affected processes. Do not add a
+provider-specific ingress implementation. Use the framework-resolved client
+address in the sign-in limiter as specified in section 3.2.
 
 ## 11. Initialization, operational commands, and readiness
 
@@ -1106,6 +1132,12 @@ implementation has already passed the check.
 | Valid credentials after a token is available | Successful session renewal and reset of the relevant key |
 | Independent normalized email/address pair | Independent quota, with the same generic credential error for unknown accounts and incorrect passwords |
 | Forged forwarding header from an untrusted peer | The effective client address and limiter key do not change |
+| Deployment with a valid nonempty list of ingress peer addresses | Startup and readiness configuration checks accept the list and register only those peers |
+| Deployment with the setting unset, blank, or containing an invalid entry | Startup and `reference:check` fail with a safe diagnostic and nonzero exit status |
+| Deployment with a request from a listed ingress carrying its replacement forwarding information | Framework-resolved client IP is used for the limiter, and distinct client IPs have distinct quotas for the same normalized email |
+| Deployment with a request from an unlisted peer carrying forged `Forwarded` or `X-Forwarded-For` headers in an isolated test | Framework ignores the untrusted forwarding information and uses the connection address. The limiter key cannot be changed through the forged headers |
+| Demo with the setting unset or whitespace-only, including forged forwarding headers | Empty trust list. Forwarding information does not change the connection address or limiter key |
+| Demo with a nonempty trusted proxy setting | Startup and `reference:check` fail with a safe diagnostic and nonzero exit status |
 | Database cache failure while evaluating the limiter | Safe 500, no authentication bypass |
 | Multiple attachments with equal creation times | Ascending ID tie-break, with no inaccessible attachment returned |
 | Invalid page, status, or nonexistent audit filter | 400, no broadened collection |
