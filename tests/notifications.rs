@@ -26,12 +26,15 @@
 
 mod support;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::Output;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use support::smtp::{Behavior, SmtpServer, Tls};
 use support::{
-    HttpClient, Instance, Mode, Process, create_request, eventually, mutate, provision, signed_in,
+    HttpClient, Instance, Mode, PASSWORD, Process, create_request, eventually, mutate, provision,
+    signed_in,
 };
 
 const REQUESTER: &str = "requester@reference.test";
@@ -709,9 +712,12 @@ async fn a_duplicate_worker_skips_an_intent_during_transport_and_after_delivery(
     );
     assert_eq!(server.connections(), 1);
     assert!(server.received().is_empty());
-    tokio::time::timeout(Duration::from_secs(10), instance.run_ok(&args))
+    let held = Untouched::capture(&instance, intent_id).await;
+    let output = tokio::time::timeout(Duration::from_secs(10), instance.run(&args))
         .await
         .expect("second worker finished while the transport was paused");
+    let during = skipped(&output, intent_id);
+    assert_eq!(Untouched::capture(&instance, intent_id).await, held);
     assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 1);
     assert_eq!(server.connections(), 1);
     assert!(server.received().is_empty());
@@ -728,7 +734,13 @@ async fn a_duplicate_worker_skips_an_intent_during_transport_and_after_delivery(
     assert_eq!((sent.status.as_str(), sent.attempts), ("SENT", 1));
     assert_eq!(server.received().len(), 1);
     duplicate().await;
-    instance.work_queue().await;
+    let before = Untouched::capture(&instance, intent_id).await;
+    let output = tokio::time::timeout(Duration::from_secs(10), instance.run(&args))
+        .await
+        .expect("the replayed job finished");
+    let after = skipped(&output, intent_id);
+    assert_ne!(during, after, "each execution has its own identifier");
+    assert_eq!(Untouched::capture(&instance, intent_id).await, before);
     assert_eq!(intent(&instance, intent_id).await, sent);
     assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 0);
     assert_eq!(server.connections(), 1);
@@ -1063,7 +1075,7 @@ async fn a_restarted_scheduler_processes_existing_work_once() {
             .unwrap()
             .lines()
             .filter(|line| {
-                line.contains("reference:reminders") && line.contains("Scheduled task finished")
+                line.contains("reference:reminders") && line.contains("Scheduled task completed.")
             })
             .count()
     };
@@ -1142,5 +1154,589 @@ async fn a_restarted_scheduler_processes_existing_work_once() {
     assert_eq!(business_state(&instance).await, committed);
     scheduler.kill().await.unwrap();
     worker.kill().await.unwrap();
+    web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_persisted_recipient_is_a_permanent_delivery_failure() {
+    let server = SmtpServer::start(Tls::StartTls).await;
+    let instance = smtp_instance(&server, "starttls", &server.ca_file).await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    submitted(&mut requester, "Invalid recipient").await;
+    submitted(&mut requester, "Valid recipient").await;
+    let created = intents(&instance).await;
+    let (invalid, valid) = (created[0].id, created[1].id);
+    instance
+        .db
+        .execute(&format!(
+            "UPDATE notification_intents SET recipient_email = 'bad address' WHERE id = {invalid}"
+        ))
+        .await;
+    let before = business_state(&instance).await;
+    let audits = instance
+        .db
+        .text("SELECT jsonb_agg(to_jsonb(a) ORDER BY id)::text FROM audit_records a")
+        .await;
+
+    // The recipient fails before any connection and never enters the retry
+    // cycle. The valid recipient is delivered as before.
+    let output = deliver(&instance).await;
+    assert!(output.contains("2 reserved, 2 dispatched"), "{output}");
+    let failed = intent(&instance, invalid).await;
+    assert_eq!(
+        (
+            failed.status.as_str(),
+            failed.attempts,
+            failed.error.as_deref()
+        ),
+        ("FAILED", 1, Some("SMTP_PERMANENT"))
+    );
+    assert_eq!(
+        instance
+            .db
+            .count(&format!(
+                "SELECT count(*) FROM notification_intents WHERE id = {invalid}
+                 AND next_attempt_at IS NULL AND dispatch_after IS NULL"
+            ))
+            .await,
+        1
+    );
+    let sent = intent(&instance, valid).await;
+    assert_eq!((sent.status.as_str(), sent.attempts), ("SENT", 1));
+    assert_eq!(
+        server.connections(),
+        1,
+        "only the valid recipient connected"
+    );
+    let received = server.received();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].to, vec![format!("<{APPROVER}>")]);
+    make_due(&instance).await;
+    let output = deliver(&instance).await;
+    assert!(output.contains("0 reserved"), "{output}");
+    assert_eq!(intent(&instance, invalid).await, failed);
+    assert_eq!(business_state(&instance).await, before);
+    assert_eq!(
+        instance
+            .db
+            .text("SELECT jsonb_agg(to_jsonb(a) ORDER BY id)::text FROM audit_records a")
+            .await,
+        audits
+    );
+    web.stop().await;
+
+    // A valid host on an unused local port is a recoverable transport
+    // failure.
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = unused.local_addr().unwrap().port().to_string();
+    drop(unused);
+    let mut unreachable = smtp_instance(&server, "starttls", &server.ca_file).await;
+    unreachable.set("REFERENCE_SMTP_PORT", &port);
+    let web = unreachable.web().await;
+    let mut requester = signed_in(&unreachable, &web, REQUESTER).await;
+    submitted(&mut requester, "Unreachable").await;
+    let id = intents(&unreachable).await[0].id;
+    deliver(&unreachable).await;
+    let pending = intent(&unreachable, id).await;
+    assert_eq!(
+        (
+            pending.status.as_str(),
+            pending.attempts,
+            pending.error.as_deref()
+        ),
+        ("PENDING", 1, Some("TRANSPORT_UNAVAILABLE"))
+    );
+    assert_eq!(retry_minutes(&unreachable, id).await, 5);
+    assert_eq!(server.connections(), 1);
+    web.stop().await;
+}
+
+/// The structured fields of each event with the message in a standard error
+/// log, in the native text or JSON format.
+fn completion_events(log: &str, message: &str) -> Vec<BTreeMap<String, Value>> {
+    log.lines()
+        .filter(|line| line.contains(message))
+        .map(|line| {
+            if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(line) {
+                assert_eq!(object["message"], message, "{line}");
+                let fields = object["fields"]
+                    .as_object()
+                    .expect("structured JSON fields");
+                return fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect();
+            }
+            text_fields(line.split_once(message).unwrap().1)
+        })
+        .collect()
+}
+
+/// The `name=value` fields that follow the message on a native text line.
+/// Quoted values are strings and bare numbers are numbers.
+fn text_fields(text: &str) -> BTreeMap<String, Value> {
+    let mut fields = BTreeMap::new();
+    let mut rest = text.trim_start();
+    while let Some((name, after)) = rest.split_once('=') {
+        let (value, remaining) = if let Some(quoted) = after.strip_prefix('"') {
+            let mut end = 0;
+            let mut escaped = false;
+            for (index, character) in quoted.char_indices() {
+                match character {
+                    '\\' if !escaped => escaped = true,
+                    '"' if !escaped => {
+                        end = index;
+                        break;
+                    }
+                    _ => escaped = false,
+                }
+            }
+            (Value::String(quoted[..end].to_owned()), &quoted[end + 1..])
+        } else {
+            let end = after.find(' ').unwrap_or(after.len());
+            let bare = &after[..end];
+            let value = bare
+                .parse::<u64>()
+                .map_or_else(|_| Value::String(bare.to_owned()), Value::from);
+            (value, &after[end..])
+        };
+        fields.insert(name.trim().to_owned(), value);
+        rest = remaining.trim_start();
+    }
+    fields
+}
+
+/// The single completion event of a one-shot run in its standard error.
+/// Standard output carries no event.
+fn single_event(output: &Output, message: &str) -> BTreeMap<String, Value> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains(message), "{stdout}");
+    let mut events = completion_events(&stderr, message);
+    assert_eq!(events.len(), 1, "{stderr}");
+    let event = events.pop().unwrap();
+    assert!(
+        event["correlation_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    assert!(event["duration_ms"].is_u64(), "{event:?}");
+    event
+}
+
+/// Run the queued jobs that exist now and return the job's completion.
+async fn job_completion(instance: &Instance) -> (BTreeMap<String, Value>, String) {
+    let output = instance.run(&["queue:work", "--stop-when-empty"]).await;
+    assert!(output.status.success());
+    let event = single_event(&output, "Notification job completed.");
+    assert_eq!(event["operation"], "notification.deliver");
+    let log = String::from_utf8_lossy(&output.stderr).into_owned()
+        + &String::from_utf8_lossy(&output.stdout);
+    (event, log)
+}
+
+/// The records that a skipped notification job must leave unchanged: every
+/// column of the intent, the requests and audit records, and the failed jobs.
+#[derive(Debug, PartialEq, Eq)]
+struct Untouched {
+    intent: Option<String>,
+    requests: Option<String>,
+    audits: Option<String>,
+    failed_jobs: i64,
+}
+
+impl Untouched {
+    async fn capture(instance: &Instance, intent_id: i64) -> Self {
+        Self {
+            intent: instance
+                .db
+                .text(&format!(
+                    "SELECT to_jsonb(n)::text FROM notification_intents n WHERE id = {intent_id}"
+                ))
+                .await,
+            requests: instance
+                .db
+                .text("SELECT jsonb_agg(to_jsonb(r) ORDER BY id)::text FROM requests r")
+                .await,
+            audits: instance
+                .db
+                .text("SELECT jsonb_agg(to_jsonb(a) ORDER BY id)::text FROM audit_records a")
+                .await,
+            failed_jobs: instance.db.count("SELECT count(*) FROM failed_jobs").await,
+        }
+    }
+}
+
+/// Require a skipped completion of the intent without an attempt or a
+/// failure category, and return its execution identifier.
+fn assert_skipped(event: &BTreeMap<String, Value>, intent_id: i64) -> String {
+    assert_eq!(event["operation"], "notification.deliver", "{event:?}");
+    assert_eq!(event["intent.id"], intent_id, "{event:?}");
+    assert_eq!(event["result"], "skipped", "{event:?}");
+    assert!(event.get("attempt").is_none_or(Value::is_null), "{event:?}");
+    assert!(
+        event.get("error.category").is_none_or(Value::is_null),
+        "{event:?}"
+    );
+    event["correlation_id"].as_str().unwrap().to_owned()
+}
+
+/// Require a worker run that exited normally with one skipped completion of
+/// the intent, and return its execution identifier.
+fn skipped(output: &Output, intent_id: i64) -> String {
+    assert!(output.status.success(), "{output:?}");
+    assert_skipped(
+        &single_event(output, "Notification job completed."),
+        intent_id,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delivery_and_scheduled_completion_logs_are_structured() {
+    const TITLE: &str = "Canary title 61aa";
+    for json_format in [false, true] {
+        let server = SmtpServer::start(Tls::StartTls).await;
+        let mut instance = smtp_instance(&server, "starttls", &server.ca_file).await;
+        instance.set("REFERENCE_SMTP_USERNAME", "reference");
+        instance.set("REFERENCE_SMTP_PASSWORD", "canary smtp secret 2b7c");
+        if json_format {
+            instance.set("LOG_FORMAT", "json");
+        }
+        let web = instance.web().await;
+        let mut requester = signed_in(&instance, &web, REQUESTER).await;
+        let mut logs = String::new();
+        let mut ids = BTreeSet::new();
+        let mut check = |event: &BTreeMap<String, Value>,
+                         intent_id: i64,
+                         result: &str,
+                         attempt: Option<u64>,
+                         category: Option<&str>| {
+            assert!(
+                ids.insert(event["correlation_id"].as_str().unwrap().to_owned()),
+                "a repeated execution identifier {event:?}"
+            );
+            assert_eq!(event["intent.id"], intent_id, "{event:?}");
+            assert_eq!(event["result"], result, "{event:?}");
+            assert_eq!(
+                event.get("attempt").and_then(Value::as_u64),
+                attempt,
+                "{event:?}"
+            );
+            assert_eq!(
+                event.get("error.category").and_then(Value::as_str),
+                category,
+                "{event:?}"
+            );
+        };
+
+        // A delivered message, a permanent rejection, and a recoverable
+        // temporary rejection. A replay of each job skips without an attempt,
+        // a failure category, or any change.
+        for (behavior, result, category, status) in [
+            (Behavior::Accept, "sent", None, "SENT"),
+            (
+                Behavior::Permanent,
+                "failed",
+                Some("SMTP_PERMANENT"),
+                "FAILED",
+            ),
+            (
+                Behavior::Transient,
+                "retrying",
+                Some("SMTP_TEMPORARY"),
+                "PENDING",
+            ),
+        ] {
+            server.set_behavior(behavior);
+            submitted(&mut requester, TITLE).await;
+            let id = intents(&instance).await.pop().unwrap().id;
+            instance.run_ok(&["reference:recover-notifications"]).await;
+            let queue = instance.db.text("SELECT queue FROM jobs").await.unwrap();
+            let payload = instance.db.text("SELECT payload FROM jobs").await.unwrap();
+            let (event, log) = job_completion(&instance).await;
+            check(&event, id, result, Some(1), category);
+            logs.push_str(&log);
+            let delivered = intent(&instance, id).await;
+            assert_eq!(
+                (
+                    delivered.status.as_str(),
+                    delivered.attempts,
+                    delivered.error.as_deref()
+                ),
+                (status, 1, category)
+            );
+            if status == "PENDING" {
+                assert_eq!(retry_minutes(&instance, id).await, 5);
+            }
+
+            let before = Untouched::capture(&instance, id).await;
+            let traffic = (server.connections(), server.received().len());
+            instance
+                .db
+                .client()
+                .execute(
+                    "INSERT INTO jobs (queue, payload, attempts, available_at, created_at)
+                     VALUES ($1, $2, 0, now(), now())",
+                    &[&queue, &payload],
+                )
+                .await
+                .unwrap();
+            let (event, log) = job_completion(&instance).await;
+            assert_skipped(&event, id);
+            check(&event, id, "skipped", None, None);
+            logs.push_str(&log);
+            assert_eq!(Untouched::capture(&instance, id).await, before);
+            assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 0);
+            assert_eq!((server.connections(), server.received().len()), traffic);
+        }
+
+        // A failure to record the accepted delivery is an operation error,
+        // not a sent message.
+        server.set_behavior(Behavior::Accept);
+        submitted(&mut requester, TITLE).await;
+        let lost = intents(&instance).await.pop().unwrap().id;
+        instance.run_ok(&["reference:recover-notifications"]).await;
+        instance
+            .db
+            .execute(
+                "CREATE FUNCTION refuse_sent() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN IF NEW.status = 'SENT' THEN RAISE EXCEPTION 'injected failure'; END IF; RETURN NEW; END $$;
+                 CREATE TRIGGER refuse_sent BEFORE UPDATE ON notification_intents
+                 FOR EACH ROW EXECUTE FUNCTION refuse_sent();",
+            )
+            .await;
+        let (event, log) = job_completion(&instance).await;
+        instance
+            .db
+            .execute(
+                "DROP TRIGGER refuse_sent ON notification_intents; DROP FUNCTION refuse_sent();",
+            )
+            .await;
+        check(
+            &event,
+            lost,
+            "error",
+            Some(1),
+            Some("NOTIFICATION_OPERATION_FAILED"),
+        );
+        assert_eq!(intent(&instance, lost).await.status, "PROCESSING");
+        logs.push_str(&log);
+        web.stop().await;
+
+        // Each scheduled task invocation has its own identifier. Failed
+        // dispatches and deferred cleanup are partial failures, and the next
+        // invocation continues.
+        let blocked = "7d2f4f0e-2d4b-4c8a-9a51-3c1e0f6b8a10";
+        let object = instance.storage.path.join("attachments").join(blocked);
+        std::fs::create_dir_all(&object).unwrap();
+        std::fs::write(object.join("blocker"), b"x").unwrap();
+        instance
+            .db
+            .execute(&format!(
+                "INSERT INTO file_objects (storage_key, state, created_at, cleanup_after)
+                 VALUES ('{blocked}', 'DELETE_PENDING', now(), now() - interval '1 second');
+                 UPDATE notification_intents SET status = 'PENDING', claim_token = NULL,
+                     claim_expires_at = NULL, next_attempt_at = now(), dispatch_after = now()
+                 WHERE id = {lost};
+                 CREATE FUNCTION reject_job_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION 'test queue insert failure'; END; $$;
+                 CREATE TRIGGER reject_job_insert BEFORE INSERT ON jobs
+                 FOR EACH ROW EXECUTE FUNCTION reject_job_insert();"
+            ))
+            .await;
+        let mut scheduled = Vec::new();
+        for round in 0..2 {
+            if round == 1 {
+                std::fs::remove_dir_all(&object).unwrap();
+                instance
+                    .db
+                    .execute(
+                        "DROP TRIGGER reject_job_insert ON jobs; DROP FUNCTION reject_job_insert();
+                         UPDATE file_objects SET cleanup_after = now() - interval '1 second';
+                         UPDATE notification_intents SET dispatch_after = now() - interval '1 second'
+                         WHERE status = 'PENDING' AND next_attempt_at <= now();",
+                    )
+                    .await;
+            }
+            let output = instance.run(&["schedule:run"]).await;
+            assert!(output.status.success(), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(
+                !String::from_utf8_lossy(&output.stdout).contains("Scheduled task completed."),
+                "completion events belong to standard error"
+            );
+            let events = completion_events(&stderr, "Scheduled task completed.");
+            assert_eq!(events.len(), 3, "{stderr}");
+            logs.push_str(&stderr);
+            logs.push_str(&String::from_utf8_lossy(&output.stdout));
+            scheduled.extend(events.into_iter().map(|event| (round, event)));
+        }
+        let find = |round: usize, task: &str| {
+            let matching: Vec<_> = scheduled
+                .iter()
+                .filter(|(r, event)| *r == round && event["operation"] == task)
+                .map(|(_, event)| event.clone())
+                .collect();
+            assert_eq!(matching.len(), 1, "{task} in round {round}");
+            matching.into_iter().next().unwrap()
+        };
+        for (round, task, result, category, counts) in [
+            (
+                0,
+                "reference:reminders",
+                "completed",
+                None,
+                vec![("created", 0)],
+            ),
+            (
+                0,
+                "reference:recover-notifications",
+                "partial_failure",
+                Some("DISPATCH_FAILED"),
+                vec![("reserved", 1), ("dispatched", 0), ("dispatch_failures", 1)],
+            ),
+            (
+                0,
+                "reference:cleanup-attachments",
+                "partial_failure",
+                Some("STORAGE_UNAVAILABLE"),
+                vec![("removed", 0), ("deferred", 1)],
+            ),
+            (
+                1,
+                "reference:reminders",
+                "completed",
+                None,
+                vec![("created", 0)],
+            ),
+            (
+                1,
+                "reference:recover-notifications",
+                "completed",
+                None,
+                vec![("reserved", 1), ("dispatched", 1), ("dispatch_failures", 0)],
+            ),
+            (
+                1,
+                "reference:cleanup-attachments",
+                "completed",
+                None,
+                vec![("removed", 1), ("deferred", 0)],
+            ),
+        ] {
+            let event = find(round, task);
+            assert_eq!(event["task"], task, "{event:?}");
+            assert!(event["duration_ms"].is_u64(), "{event:?}");
+            assert_eq!(event["result"], result, "{event:?}");
+            assert_eq!(
+                event.get("error.category").and_then(Value::as_str),
+                category,
+                "{event:?}"
+            );
+            for (name, value) in counts {
+                assert_eq!(event[name], value, "{name} in {event:?}");
+            }
+            assert!(
+                ids.insert(event["correlation_id"].as_str().unwrap().to_owned()),
+                "a repeated invocation identifier {event:?}"
+            );
+        }
+        assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 1);
+        assert_eq!(
+            instance.db.count("SELECT count(*) FROM file_objects").await,
+            0
+        );
+
+        // No message content, address, credential, or connection detail
+        // reaches the logs.
+        for canary in [
+            TITLE,
+            REQUESTER,
+            APPROVER,
+            PASSWORD,
+            "canary smtp secret 2b7c",
+            instance.env["APP_KEY"].as_str(),
+            instance.env["DATABASE_URL"].as_str(),
+            "postgres://",
+        ] {
+            assert!(!logs.contains(canary), "{canary:?} leaked: {logs}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_cancelled_reminder_completes_without_failure() {
+    let server = SmtpServer::start(Tls::StartTls).await;
+    let instance = smtp_instance(&server, "starttls", &server.ca_file).await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    let request_id = submitted(&mut requester, "Cancelled reminder").await;
+    deliver(&instance).await;
+    let submission = intents(&instance).await;
+    assert_eq!(submission.len(), 1);
+    assert_eq!(submission[0].status, "SENT");
+    assert_eq!(server.received().len(), 1);
+
+    // A reminder is created and its job is queued.
+    age(&instance, &request_id.to_string(), "2 days").await;
+    instance.run_ok(&["reference:reminders"]).await;
+    instance.run_ok(&["reference:recover-notifications"]).await;
+    let reminders: Vec<Intent> = intents(&instance)
+        .await
+        .into_iter()
+        .filter(|row| row.kind == "REMINDER" && row.request_id == request_id)
+        .collect();
+    assert_eq!(reminders.len(), 1);
+    assert_eq!(reminders[0].status, "PENDING");
+    let reminder = reminders[0].id;
+    assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 1);
+
+    // The decision cancels the reminder while its job remains queued.
+    let mut approver = signed_in(&instance, &web, APPROVER).await;
+    mutate(
+        &mut approver,
+        "POST",
+        &format!("/requests/{request_id}/approve"),
+        json!({ "revision": "2" }),
+    )
+    .await
+    .assert_status(303);
+    let cancelled = intent(&instance, reminder).await;
+    assert_eq!(
+        (cancelled.status.as_str(), cancelled.attempts),
+        ("CANCELLED", 0)
+    );
+    assert_eq!(
+        instance
+            .db
+            .count(&format!(
+                "SELECT count(*) FROM notification_intents WHERE id = {reminder}
+                 AND next_attempt_at IS NULL AND dispatch_after IS NULL"
+            ))
+            .await,
+        1
+    );
+    assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 1);
+    let decision = intents(&instance).await.pop().unwrap();
+    assert_eq!(
+        (decision.kind.as_str(), decision.status.as_str()),
+        ("APPROVED", "PENDING")
+    );
+
+    // The queued reminder job completes normally without a delivery.
+    let all = "SELECT count(*)::text || ':' || jsonb_agg(to_jsonb(n) ORDER BY id)::text
+               FROM notification_intents n";
+    let before = Untouched::capture(&instance, reminder).await;
+    let notifications = instance.db.text(all).await;
+    let traffic = (server.connections(), server.received().len());
+    let (event, _) = job_completion(&instance).await;
+    assert_skipped(&event, reminder);
+    assert_eq!(Untouched::capture(&instance, reminder).await, before);
+    assert_eq!(instance.db.text(all).await, notifications);
+    assert_eq!((server.connections(), server.received().len()), traffic);
+    assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 0);
+    assert_eq!(intent(&instance, reminder).await, cancelled);
+    assert_eq!(intent(&instance, decision.id).await, decision);
     web.stop().await;
 }

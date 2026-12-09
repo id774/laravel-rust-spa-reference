@@ -444,10 +444,27 @@ impl Instance {
         let mut command = self.command(&["serve", "--host", &host_text, "--port", &port]);
         command.stdout(Stdio::null()).stderr(Stdio::piped());
         let child = command.spawn().expect("start the web role");
-        let process = Process {
+        Self::listening(child, SocketAddr::new(host, self.port)).await
+    }
+
+    /// Start the web process with its standard output and standard error
+    /// captured in separate files.
+    pub async fn web_separated(&self, stdout: &Path, stderr: &Path) -> Process {
+        let port = self.port.to_string();
+        let child = self.spawn_separated(
+            &["serve", "--host", "127.0.0.1", "--port", &port],
+            stdout,
+            stderr,
+        );
+        Self::listening(
             child,
-            address: SocketAddr::new(host, self.port),
-        };
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.port),
+        )
+        .await
+    }
+
+    async fn listening(child: Child, address: SocketAddr) -> Process {
+        let process = Process { child, address };
         for _ in 0..200 {
             if tokio::net::TcpStream::connect(process.address)
                 .await
@@ -475,6 +492,18 @@ impl Instance {
             .stderr(log)
             .spawn()
             .expect("start a process role with logging")
+    }
+
+    /// Start a long-lived role with its standard output and standard error
+    /// captured in separate files.
+    pub fn spawn_separated(&self, args: &[&str], stdout: &Path, stderr: &Path) -> Child {
+        let stdout = std::fs::File::create(stdout).expect("create the standard output log");
+        let stderr = std::fs::File::create(stderr).expect("create the standard error log");
+        self.command(args)
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+            .expect("start a process role with separate logs")
     }
 
     /// Process the queued jobs that exist now, then stop.

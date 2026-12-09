@@ -66,6 +66,7 @@ pub fn configure() -> ApplicationBuilder {
         })
         .with_middleware(|stack, config| {
             stack.web(middleware::configure_web);
+            stack.append(middleware::LogRequestCompletion);
             middleware::trust_ingress(stack, config);
         })
         .with_errors(|errors, _| {

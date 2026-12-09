@@ -38,7 +38,6 @@ export function RequestForm({ data, errors, processing, submitLabel, onChange, o
         name="title"
         label="Title"
         value={data.title}
-        maxLength={120}
         error={errors.title}
         onChange={(value) => onChange('title', value)}
       />
@@ -46,7 +45,6 @@ export function RequestForm({ data, errors, processing, submitLabel, onChange, o
         name="description"
         label="Description"
         value={data.description}
-        maxLength={4000}
         error={errors.description}
         onChange={(value) => onChange('description', value)}
       />

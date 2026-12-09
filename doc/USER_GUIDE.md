@@ -173,8 +173,10 @@ In deployment, the default waiting period for a reminder is 24 hours. In the
 local demo, it is 60 seconds. The scheduler checks once per minute, and the
 worker handles delivery. The delay is therefore not an exact delivery time.
 The scheduler records only one first reminder occurrence per request and
-recipient. A decision cancels unclaimed reminders. A delivery that has already
-started may finish after the decision.
+recipient. A decision cancels pending reminders. A delivery that has already
+started may finish after the decision. A failed reminder remains failed until
+an operator explicitly retries it, at which point the application cancels it
+if the request is no longer submitted.
 
 For the local demo, use `./scripts/demo.sh deliveries` from the repository
 root to inspect captured sample messages. Operators can inspect durable

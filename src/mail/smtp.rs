@@ -46,11 +46,12 @@ impl std::fmt::Debug for SmtpTransport {
 }
 
 impl SmtpTransport {
-    /// Build a transport from validated SMTP settings.
+    /// Build a transport from validated SMTP settings without connecting.
     ///
     /// # Errors
     ///
-    /// Fails when the TLS parameters can't be built.
+    /// Fails with a permanent delivery failure when the TLS parameters can't
+    /// be built, because a repeated attempt can't overcome it.
     pub fn new(settings: &SmtpSettings) -> laravel::Result<Self> {
         let builder = match settings.tls {
             SmtpTls::StartTls => {
@@ -58,7 +59,7 @@ impl SmtpTransport {
             }
             SmtpTls::Implicit => AsyncSmtpTransport::<Tokio1Executor>::relay(&settings.host),
         }
-        .map_err(|_| laravel::Error::msg("the SMTP TLS parameters are invalid"))?
+        .map_err(builder_failure)?
         .port(settings.port)
         .timeout(Some(TRANSPORT_BOUND));
         let builder = match &settings.credentials {
@@ -129,6 +130,11 @@ impl SmtpTransport {
     }
 }
 
+/// The permanent delivery failure of a TLS transport that can't be built.
+fn builder_failure<E>(_error: E) -> laravel::Error {
+    DeliveryFailure::permanent(FailureCategory::SmtpPermanent).into()
+}
+
 /// Classify an SMTP error into a safe delivery failure.
 #[must_use]
 pub fn classify(error: &lettre::transport::smtp::Error) -> DeliveryFailure {
@@ -162,5 +168,24 @@ impl Transport for SmtpTransport {
                 Err(DeliveryFailure::recoverable(FailureCategory::TransportUnavailable).into())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::notifications::Delivery;
+
+    #[test]
+    fn transport_builder_failure_is_permanent() {
+        // Lettre does not expose a way to construct its builder error, and a
+        // real failure depends on the host's certificate store. The test
+        // therefore applies the same conversion to another error value.
+        let error = builder_failure(std::io::Error::other("TLS parameters"));
+        let failure = error.downcast_ref::<DeliveryFailure>().unwrap();
+        assert_eq!(
+            failure.delivery(),
+            Delivery::Permanent(FailureCategory::SmtpPermanent)
+        );
     }
 }

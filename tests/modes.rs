@@ -25,10 +25,12 @@
 mod support;
 
 use std::process::Output;
+use std::time::Duration;
 
 use serde_json::json;
+use support::smtp::{SmtpServer, Tls};
 use support::{
-    Body, Instance, Mode, PASSWORD, Part, create_request, detail, pdf, sign_in, signed_in,
+    Body, Instance, Mode, PASSWORD, Part, create_request, detail, mutate, pdf, sign_in, signed_in,
 };
 
 const REQUESTER: &str = "requester@reference.test";
@@ -512,6 +514,96 @@ async fn the_binary_requires_canonical_deployment_origins_and_encrypted_sessions
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_environment_session_policy_and_demo_origin_are_enforced() {
+    let deployment = Instance::deployment("192.0.2.10").await;
+    let demo = Instance::demo().await;
+    let port = demo.port;
+    let writes = "SELECT (SELECT count(*) FROM requests) + (SELECT count(*) FROM audit_records)
+                 + (SELECT count(*) FROM notification_intents) + (SELECT count(*) FROM sessions)
+                 + (SELECT count(*) FROM jobs)";
+
+    for (mut instance, email, password) in [
+        (deployment, REQUESTER, PASSWORD),
+        (demo, "requester@example.test", support::DEMO_PASSWORD),
+    ] {
+        let before = instance.db.count(writes).await;
+        let key = instance.env["APP_KEY"].clone();
+        let mut cases = vec![
+            ("APP_ENV", "local".to_owned(), "APP_ENV must be production."),
+            (
+                "APP_DEBUG",
+                "true".to_owned(),
+                "APP_DEBUG must be disabled.",
+            ),
+            (
+                "SESSION_LIFETIME",
+                "60".to_owned(),
+                "SESSION_LIFETIME must be 120 minutes.",
+            ),
+            (
+                "SESSION_SAME_SITE",
+                "none".to_owned(),
+                "SESSION_SAME_SITE must be lax.",
+            ),
+        ];
+        if instance.mode == Mode::Demo {
+            cases.push((
+                "SESSION_SECURE_COOKIE",
+                "true".to_owned(),
+                "SESSION_SECURE_COOKIE must be disabled in demo mode.",
+            ));
+            for url in [
+                format!("http://reference.example.test:{port}"),
+                format!("https://127.0.0.1:{port}"),
+                format!("http://127.0.0.1:{port}/path"),
+                format!("http://127.0.0.1:{port}?x=1"),
+                format!("http://127.0.0.1:{port}#fragment"),
+                format!("http://user:validation-only@127.0.0.1:{port}"),
+                format!("http://127.0.0.1:{port}/"),
+                "http://127.0.0.1:0".to_owned(),
+            ] {
+                cases.push((
+                    "APP_URL",
+                    url,
+                    "APP_URL must be a canonical HTTP loopback origin in demo mode.",
+                ));
+            }
+        }
+        for (name, value, diagnostic) in cases {
+            let original = instance.env[name].clone();
+            instance.set(name, &value);
+            let port = instance.port.to_string();
+            for args in [
+                &["reference:check"][..],
+                &["serve", "--host", "127.0.0.1", "--port", &port],
+                &["queue:work"],
+                &["schedule:work"],
+            ] {
+                let text = refused(&instance.run(args).await, diagnostic);
+                assert!(!text.contains("validation-only"), "URL userinfo leaked");
+                assert!(!text.contains(&key), "the application key leaked");
+            }
+            instance.set(name, &original);
+        }
+        assert_eq!(
+            instance.db.count(writes).await,
+            before,
+            "a refused role wrote"
+        );
+
+        // The valid settings remain ready and serve sign-in and the list.
+        instance.run_ok(&["reference:check"]).await;
+        let web = instance.web().await;
+        let mut client = instance.client(&web);
+        sign_in(&mut client, email, password)
+            .await
+            .assert_status(303);
+        client.get("/requests").await.assert_status(200);
+        web.stop().await;
+    }
+}
+
 async fn assert_all_roles_refuse(instance: &Instance, diagnostic: &str) {
     let port = instance.port.to_string();
     for args in [
@@ -523,6 +615,123 @@ async fn assert_all_roles_refuse(instance: &Instance, diagnostic: &str) {
         let text = refused(&instance.run(args).await, diagnostic);
         assert!(!text.contains("validation-only"), "URL userinfo leaked");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smtp_structure_is_validated_without_connecting_at_startup() {
+    const SECRET: &str = "canary smtp secret 9e04";
+    let server = SmtpServer::start(Tls::StartTls).await;
+    let mut instance = Instance::deployment("192.0.2.10").await;
+    instance.set("REFERENCE_SMTP_HOST", "localhost");
+    instance.set("REFERENCE_SMTP_PORT", &server.port.to_string());
+    instance.set("REFERENCE_SMTP_USERNAME", "reference");
+    instance.set("REFERENCE_SMTP_PASSWORD", SECRET);
+    let state = "SELECT concat_ws('|',
+                     (SELECT count(*) FROM requests), (SELECT count(*) FROM audit_records),
+                     (SELECT count(*) FROM notification_intents), (SELECT count(*) FROM sessions),
+                     (SELECT count(*) FROM jobs), (SELECT count(*) FROM migrations),
+                     (SELECT coalesce(jsonb_agg(to_jsonb(u) ORDER BY id), '[]')::text FROM users u))";
+    let before = instance.db.text(state).await;
+
+    // Each invalid value stops every role and the one-shot migration with its
+    // diagnostic, before any database write or SMTP connection.
+    for (name, value, diagnostic) in [
+        (
+            "REFERENCE_SMTP_HOST",
+            "bad host!",
+            "REFERENCE_SMTP_HOST must be a valid DNS host name or IP address.",
+        ),
+        (
+            "MAIL_FROM_ADDRESS",
+            "bad address",
+            "MAIL_FROM_ADDRESS must be a valid sender email address.",
+        ),
+        (
+            "MAIL_FROM_NAME",
+            "   ",
+            "MAIL_FROM_NAME must be a nonempty sender name without control characters.",
+        ),
+        (
+            "REFERENCE_SMTP_PORT",
+            "+1",
+            "REFERENCE_SMTP_PORT must be a TCP port number.",
+        ),
+    ] {
+        let original = instance.env[name].clone();
+        instance.set(name, value);
+        assert_all_roles_refuse(&instance, diagnostic).await;
+        let migrate = instance.run(&["migrate", "--force"]).await;
+        let text = refused(&migrate, diagnostic);
+        assert!(!text.contains(SECRET), "the SMTP secret leaked");
+        let port = instance.port.to_string();
+        for args in [
+            &["reference:check"][..],
+            &["serve", "--host", "127.0.0.1", "--port", &port],
+        ] {
+            let text = combined(&instance.run(args).await);
+            assert!(!text.contains(SECRET), "the SMTP secret leaked: {text}");
+        }
+        instance.set(name, &original);
+    }
+    assert_eq!(
+        instance.db.text(state).await,
+        before,
+        "a refused role wrote"
+    );
+    assert_eq!(server.connections(), 0);
+
+    // A valid configuration starts every role without connecting to the SMTP
+    // server.
+    instance.run_ok(&["reference:check"]).await;
+    let web = instance.web().await;
+    let mut client = instance.client(&web);
+    client.get("/up").await.assert_status(200);
+    for role in [&["queue:work", "--sleep", "1"][..], &["schedule:work"]] {
+        let mut child = instance.spawn(role);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(child.try_wait().unwrap().is_none(), "{role:?} stopped");
+        child.kill().await.unwrap();
+    }
+    web.stop().await;
+    assert_eq!(server.connections(), 0, "startup opened an SMTP connection");
+
+    // A valid host on an unused local port is ready, and the business
+    // workflow continues without a reachable mail server.
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = unused.local_addr().unwrap().port().to_string();
+    drop(unused);
+    instance.set("REFERENCE_SMTP_HOST", "127.0.0.1");
+    instance.set("REFERENCE_SMTP_PORT", &port);
+    instance.run_ok(&["reference:check"]).await;
+    let web = instance.web().await;
+    let mut client = instance.client(&web);
+    client.get("/up").await.assert_status(200);
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    let id = create_request(&mut requester, "Unreachable mail", "Still accepted").await;
+    mutate(
+        &mut requester,
+        "POST",
+        &format!("/requests/{id}/submit"),
+        json!({ "revision": "1" }),
+    )
+    .await
+    .assert_status(303);
+    assert_eq!(
+        instance
+            .db
+            .text(&format!("SELECT status FROM requests WHERE id = {id}"))
+            .await
+            .as_deref(),
+        Some("SUBMITTED")
+    );
+    for role in [&["queue:work", "--sleep", "1"][..], &["schedule:work"]] {
+        let mut child = instance.spawn(role);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(child.try_wait().unwrap().is_none(), "{role:?} stopped");
+        child.kill().await.unwrap();
+    }
+    web.stop().await;
+    assert_eq!(server.connections(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

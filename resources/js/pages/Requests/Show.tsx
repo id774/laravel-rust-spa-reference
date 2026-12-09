@@ -144,7 +144,6 @@ function RejectForm({ request }: { request: RequestDetail }) {
         name="reason"
         label="Rejection reason"
         value={form.data.reason}
-        maxLength={1000}
         error={form.errors.reason}
         onChange={(value) => form.setData('reason', value)}
       />

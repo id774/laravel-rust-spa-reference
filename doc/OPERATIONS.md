@@ -43,6 +43,15 @@ failure categories and identifiers needed to investigate individual operations.
 A correlation identifier on an unexpected browser failure can help associate
 that failure with its operational record.
 
+At the normal information log level, HTTP responses, delivery jobs, and
+scheduled tasks produce structured completion events on standard error. Each
+includes a correlation identifier, operation, result, and duration in
+milliseconds. HTTP events include the response status. Job and task events
+include the applicable intent or task identifiers. A scheduled scan with
+failed dispatches or deferred storage cleanup reports a partial failure even
+when the scheduler can continue. Use the correlation identifier and safe
+failure category to relate an unsuccessful operation to its diagnostic events.
+
 The business audit log is stored in PostgreSQL. Each successful request
 mutation records the actor, request, operation, time, revision, transition,
 and relevant changes. A successful mutation and its corresponding audit
@@ -98,9 +107,9 @@ cycle in `FAILED`. The normal cycle allows at most three delivery attempts.
 
 | Failure category | Interpretation |
 | --- | --- |
-| `SMTP_TEMPORARY` | Temporary SMTP rejection or another recoverable SMTP failure. |
-| `SMTP_PERMANENT` | Permanent SMTP delivery rejection or other permanent transport failure. |
-| `TRANSPORT_UNAVAILABLE` | The configured transport cannot complete the operation, such as a TLS or connectivity failure or a local capture failure. |
+| `SMTP_TEMPORARY` | Temporary SMTP rejection (4xx response). |
+| `SMTP_PERMANENT` | Permanent SMTP rejection (5xx response) or invalid permanent transport or recipient configuration. |
+| `TRANSPORT_UNAVAILABLE` | A recoverable TLS, connectivity, timeout, or local capture failure. |
 | `INTERRUPTED` | A processing claim expired before its delivery result was recorded. |
 
 An unsuccessful queue dispatch leaves the intent pending with a two-minute

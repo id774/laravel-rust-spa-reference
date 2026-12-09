@@ -255,8 +255,17 @@ pub fn parse_multipart(content_type: &str, body: &[u8]) -> Result<Vec<Part>, Mal
         .ok_or(MalformedMultipart)?;
     let mut parts = Vec::new();
     loop {
-        if rest.starts_with(b"--") {
-            return Ok(parts);
+        if let Some(tail) = rest.strip_prefix(b"--") {
+            let padding = tail
+                .iter()
+                .take_while(|&&byte| byte == b' ' || byte == b'\t')
+                .count();
+            let tail = &tail[padding..];
+            return if tail.is_empty() || tail.starts_with(b"\r\n") {
+                Ok(parts)
+            } else {
+                Err(MalformedMultipart)
+            };
         }
         rest = rest.strip_prefix(b"\r\n").ok_or(MalformedMultipart)?;
         let end = find(rest, &separator).ok_or(MalformedMultipart)?;
@@ -398,6 +407,12 @@ pub fn bounded_text(
         errors.push((
             name,
             format!("The {name} field must not be longer than {max} characters."),
+        ));
+        None
+    } else if value.contains('\0') {
+        errors.push((
+            name,
+            format!("The {name} field must not contain a null character."),
         ));
         None
     } else {
@@ -599,5 +614,73 @@ Content-Disposition: form-data; name=\"file\"; filename=\"b.pdf\"\r\n\r\n%PDF-\r
         assert_eq!(positive_id("9223372036854775808"), None);
         assert_eq!(positive_id("-1"), None);
         assert_eq!(positive_id("+1"), None);
+    }
+
+    #[test]
+    fn bounded_text_rejects_null_characters() {
+        let mut errors = Vec::new();
+        let form = Form::from_urlencoded(b"title=A%00B&reason=A%00B");
+        assert_eq!(bounded_text(&form, "title", 120, &mut errors), None);
+        assert_eq!(bounded_text(&form, "reason", 1000, &mut errors), None);
+        let form = Form::from_json(br#"{"description":"A\u0000B","reason":"A\u0000B"}"#);
+        assert_eq!(bounded_text(&form, "description", 4000, &mut errors), None);
+        assert_eq!(bounded_text(&form, "reason", 1000, &mut errors), None);
+        let expected = |name: &'static str| {
+            (
+                name,
+                format!("The {name} field must not contain a null character."),
+            )
+        };
+        assert_eq!(
+            errors,
+            vec![
+                expected("title"),
+                expected("reason"),
+                expected("description"),
+                expected("reason"),
+            ]
+        );
+
+        let mut errors = Vec::new();
+        let form = Form::from_json(br#"{"description":" Line 1\n\tLine 2 "}"#);
+        assert_eq!(
+            bounded_text(&form, "description", 4000, &mut errors),
+            Some("Line 1\n\tLine 2".to_owned())
+        );
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn multipart_requires_a_valid_closing_boundary() {
+        let body = |closing: &[u8]| {
+            let mut body =
+                b"--b\r\nContent-Disposition: form-data; name=\"revision\"\r\n\r\n4\r\n--b\r\n\
+Content-Disposition: form-data; name=\"file\"; filename=\"a.pdf\"\r\n\r\n%PDF-1\r\n"
+                    .to_vec();
+            body.extend_from_slice(closing);
+            body
+        };
+        let content_type = "multipart/form-data; boundary=b";
+        for closing in [
+            b"--b--".as_slice(),
+            b"--b--\r\n",
+            b"--b-- \t\r\nepilogue",
+            b"--b-- \t",
+        ] {
+            let parts = parse_multipart(content_type, &body(closing)).unwrap();
+            assert_eq!(parts.len(), 2);
+            let form = Form::from_parts(parts);
+            assert_eq!(form.field("revision"), Field::Text("4".to_owned()));
+            assert_eq!(
+                form.file("file").unwrap(),
+                ("a.pdf".to_owned(), b"%PDF-1".to_vec())
+            );
+        }
+        for closing in [b"--b--garbage".as_slice(), b"--b---", b"--b-- \tjunk\r\n"] {
+            assert_eq!(
+                parse_multipart(content_type, &body(closing)).unwrap_err(),
+                MalformedMultipart
+            );
+        }
     }
 }

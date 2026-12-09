@@ -138,8 +138,8 @@ Use invented sample data and a harmless PDF, PNG, or JPEG file of at most
    Delivery is asynchronous. Allow the scheduler and worker to process it.
    Confirm that further scans do not produce another first reminder for the
    same request and recipient.
-9. Sign in as the Approver, decide the third request, and inspect its final
-   state. Sign out and sign in as the Administrator.
+9. Sign out as the Requester and sign in as the Approver. Decide the third
+   request and inspect its final state. Sign out and sign in as the Administrator.
 10. Open **Requests** and **Audit log**. Confirm the requests, their decisions,
     their revisions, and the recorded audit history. The Administrator is
     read-only for workflow and attachment changes.

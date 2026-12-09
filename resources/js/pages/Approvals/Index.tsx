@@ -53,7 +53,6 @@ export default function Index({ requests, pagination, filters }: Props) {
             name="q"
             type="search"
             value={q}
-            maxLength={120}
             onChange={(event) => setQ(event.target.value)}
             className="rounded border border-slate-500 px-2 py-1"
           />

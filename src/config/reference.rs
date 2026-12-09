@@ -15,11 +15,14 @@
 // v1.0 2026-12-09
 //      Initial release.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use laravel::config::Section;
-use url::Url;
+use laravel::config::app::Environment;
+use laravel::cookie::SameSite;
+use url::{Host, Url};
 
 /// Application-owned settings and the original deployment URL input.
 #[derive(Clone, Section)]
@@ -59,6 +62,14 @@ pub struct Reference {
     /// The optional SMTP password.
     #[env("REFERENCE_SMTP_PASSWORD")]
     pub smtp_password: Option<String>,
+
+    // The explicit sender, which is compared with the effective framework
+    // sender.
+    #[env("MAIL_FROM_ADDRESS")]
+    mail_from_address: Option<String>,
+
+    #[env("MAIL_FROM_NAME")]
+    mail_from_name: Option<String>,
 
     /// The waiting period before a submitted request receives a reminder.
     #[env("REFERENCE_REMINDER_AFTER_SECONDS")]
@@ -153,6 +164,8 @@ pub fn settings() -> laravel::Result<Settings> {
 pub fn validate_config(config: &laravel::config::Config) -> laravel::Result<Settings> {
     let public_root = config.app.public_path("");
     let framework = Framework {
+        production: config.app.env == Environment::Production,
+        debug: config.app.debug,
         mailer: config.mail.default.clone(),
         session_database: matches!(
             config.session.driver,
@@ -160,9 +173,13 @@ pub fn validate_config(config: &laravel::config::Config) -> laravel::Result<Sett
         ),
         session_encrypted: config.session.encrypt,
         session_secure: config.session.secure,
+        session_lifetime: *config.session.lifetime,
+        session_same_site_lax: matches!(config.session.same_site, SameSite::Lax),
         cache: config.cache.default.clone(),
         queue: config.queue.default.clone(),
         url: config.app.url.clone(),
+        from_address: config.mail.from.email().to_owned(),
+        from_name: config.mail.from.name().map(str::to_owned),
     };
 
     validate(config.section::<Reference>(), &framework, &public_root)
@@ -171,19 +188,39 @@ pub fn validate_config(config: &laravel::config::Config) -> laravel::Result<Sett
 /// The framework settings that the configuration contract fixes.
 #[derive(Clone, Debug)]
 struct Framework {
+    production: bool,
+    debug: bool,
     mailer: String,
     session_database: bool,
     session_encrypted: bool,
     session_secure: Option<bool>,
+    session_lifetime: Duration,
+    session_same_site_lax: bool,
     cache: String,
     queue: String,
     url: String,
+    from_address: String,
+    from_name: Option<String>,
 }
 
 fn is_canonical_https_origin(input: &str) -> bool {
     Url::parse(input).is_ok_and(|parsed| {
         parsed.scheme() == "https"
             && parsed.has_host()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.path() == "/"
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && parsed.origin().ascii_serialization() == input
+    })
+}
+
+fn is_canonical_http_loopback_origin(input: &str) -> bool {
+    Url::parse(input).is_ok_and(|parsed| {
+        parsed.scheme() == "http"
+            && parsed.host() == Some(Host::Ipv4(Ipv4Addr::LOCALHOST))
+            && parsed.port() != Some(0)
             && parsed.username().is_empty()
             && parsed.password().is_none()
             && parsed.path() == "/"
@@ -203,6 +240,12 @@ fn check_framework(
         Mode::Demo => "capture",
         Mode::Deployment => "smtp",
     };
+    if !framework.production {
+        problems.push("APP_ENV must be production.".to_owned());
+    }
+    if framework.debug {
+        problems.push("APP_DEBUG must be disabled.".to_owned());
+    }
     if framework.mailer != mailer {
         problems.push(format!("MAIL_MAILER must be `{mailer}` in this mode."));
     }
@@ -212,11 +255,28 @@ fn check_framework(
     if !framework.session_encrypted {
         problems.push("SESSION_ENCRYPT must be enabled.".to_owned());
     }
+    if framework.session_lifetime != Duration::from_mins(120) {
+        problems.push("SESSION_LIFETIME must be 120 minutes.".to_owned());
+    }
+    if !framework.session_same_site_lax {
+        problems.push("SESSION_SAME_SITE must be lax.".to_owned());
+    }
     if framework.cache != "database" {
         problems.push("CACHE_STORE must be `database`.".to_owned());
     }
     if framework.queue != "database" {
         problems.push("QUEUE_CONNECTION must be `database`.".to_owned());
+    }
+    if mode == Mode::Demo {
+        if app_url != Some(framework.url.as_str())
+            || !is_canonical_http_loopback_origin(&framework.url)
+        {
+            problems
+                .push("APP_URL must be a canonical HTTP loopback origin in demo mode.".to_owned());
+        }
+        if framework.session_secure != Some(false) {
+            problems.push("SESSION_SECURE_COOKIE must be disabled in demo mode.".to_owned());
+        }
     }
     if mode == Mode::Deployment {
         if app_url != Some(framework.url.as_str()) || !is_canonical_https_origin(&framework.url) {
@@ -336,6 +396,9 @@ fn validate(
         },
     };
 
+    if mode == Mode::Deployment {
+        check_sender(reference, framework, &mut problems);
+    }
     let trusted_proxies =
         trusted_proxies(mode, reference.trusted_proxies.as_deref(), &mut problems);
     check_framework(mode, reference.app_url.as_deref(), framework, &mut problems);
@@ -426,12 +489,15 @@ fn smtp_settings(
     problems: &mut Vec<String>,
 ) -> Option<SmtpSettings> {
     let host = present(reference.smtp_host.as_deref());
-    if host.is_none() {
-        problems.push("REFERENCE_SMTP_HOST is required in deployment mode.".to_owned());
+    match host {
+        None => problems.push("REFERENCE_SMTP_HOST is required in deployment mode.".to_owned()),
+        Some(host) if !is_valid_smtp_host(host) => problems
+            .push("REFERENCE_SMTP_HOST must be a valid DNS host name or IP address.".to_owned()),
+        Some(_) => {}
     }
     let port = match present(reference.smtp_port.as_deref()) {
         Some(port) => match port.parse::<u16>() {
-            Ok(port) if port > 0 && is_plain_digits(&port.to_string()) => Some(port),
+            Ok(number) if number > 0 && is_plain_digits(port) => Some(number),
             _ => {
                 problems.push("REFERENCE_SMTP_PORT must be a TCP port number.".to_owned());
                 None
@@ -463,6 +529,67 @@ fn smtp_settings(
     })
 }
 
+/// Whether the SMTP host is a plain IP address or an ASCII DNS host name. No
+/// name is resolved.
+fn is_valid_smtp_host(host: &str) -> bool {
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = name.split('.').collect();
+    let valid_labels = labels.iter().all(|label| {
+        let bytes = label.as_bytes();
+        (1..=63).contains(&bytes.len())
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+            && bytes[0] != b'-'
+            && bytes[bytes.len() - 1] != b'-'
+    });
+    // A name made only of numeric labels is an invalid IPv4 address rather than
+    // a host name.
+    valid_labels
+        && !labels
+            .iter()
+            .all(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn is_valid_sender_address(address: &str) -> bool {
+    !address.is_empty()
+        && address == address.trim()
+        && !address.chars().any(char::is_control)
+        && address.parse::<lettre::Address>().is_ok()
+}
+
+fn is_valid_sender_name(name: &str) -> bool {
+    !name.trim().is_empty() && !name.chars().any(char::is_control)
+}
+
+/// Validate the explicit sender and the sender that the framework mailer
+/// uses, without printing either.
+fn check_sender(reference: &Reference, framework: &Framework, problems: &mut Vec<String>) {
+    let explicit = reference.mail_from_address.as_deref();
+    if !explicit.is_some_and(is_valid_sender_address)
+        || !is_valid_sender_address(&framework.from_address)
+    {
+        problems.push("MAIL_FROM_ADDRESS must be a valid sender email address.".to_owned());
+    }
+    let explicit = reference.mail_from_name.as_deref();
+    if !explicit.is_some_and(is_valid_sender_name)
+        || !framework
+            .from_name
+            .as_deref()
+            .is_some_and(is_valid_sender_name)
+    {
+        problems.push(
+            "MAIL_FROM_NAME must be a nonempty sender name without control characters.".to_owned(),
+        );
+    }
+}
+
 fn present(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.trim().is_empty())
 }
@@ -485,10 +612,14 @@ mod tests {
     fn framework(reference: &Reference) -> Framework {
         let demo = reference.mode == "demo";
         Framework {
+            production: true,
+            debug: false,
             mailer: if demo { "capture" } else { "smtp" }.to_owned(),
             session_database: true,
             session_encrypted: true,
             session_secure: Some(!demo),
+            session_lifetime: Duration::from_mins(120),
+            session_same_site_lax: true,
             cache: "database".to_owned(),
             queue: "database".to_owned(),
             url: if demo {
@@ -497,6 +628,8 @@ mod tests {
                 "https://reference.example.test"
             }
             .to_owned(),
+            from_address: "reference@example.test".to_owned(),
+            from_name: Some("Reference Application".to_owned()),
         }
     }
 
@@ -529,7 +662,14 @@ mod tests {
     fn reference(mode: &str) -> Reference {
         Reference {
             mode: mode.to_owned(),
-            app_url: Some("https://reference.example.test".to_owned()),
+            app_url: Some(
+                if mode == "demo" {
+                    "http://127.0.0.1:8000"
+                } else {
+                    "https://reference.example.test"
+                }
+                .to_owned(),
+            ),
             private_storage_root: Some("/var/lib/reference/private".to_owned()),
             mail_capture_root: None,
             smtp_host: Some("smtp.example.test".to_owned()),
@@ -537,6 +677,8 @@ mod tests {
             smtp_tls: Some("starttls".to_owned()),
             smtp_username: None,
             smtp_password: None,
+            mail_from_address: Some("reference@example.test".to_owned()),
+            mail_from_name: Some("Reference Application".to_owned()),
             reminder_after_seconds: None,
             trusted_proxies: Some("192.0.2.10".to_owned()),
         }
@@ -565,6 +707,242 @@ mod tests {
         ] {
             assert!(!is_canonical_https_origin(url));
         }
+    }
+
+    #[test]
+    fn fixed_environment_and_session_settings_are_required() {
+        type Change = fn(&mut Framework);
+        let cases: [(&str, Change); 4] = [
+            ("APP_ENV must be production.", |settings| {
+                settings.production = false;
+            }),
+            ("APP_DEBUG must be disabled.", |settings| {
+                settings.debug = true;
+            }),
+            ("SESSION_LIFETIME must be 120 minutes.", |settings| {
+                settings.session_lifetime = Duration::from_mins(60);
+            }),
+            ("SESSION_SAME_SITE must be lax.", |settings| {
+                settings.session_same_site_lax = false;
+            }),
+        ];
+        for mode in ["deployment", "demo"] {
+            let mut reference = reference(mode);
+            if mode == "demo" {
+                reference.mail_capture_root = Some("/var/lib/reference/capture".to_owned());
+                reference.trusted_proxies = None;
+            }
+            assert!(
+                validate(&reference, &framework(&reference), Path::new("/app/public")).is_ok(),
+                "{mode} rejected the valid settings"
+            );
+
+            for (diagnostic, change) in cases {
+                let mut settings = framework(&reference);
+                change(&mut settings);
+                let error = validate(&reference, &settings, Path::new("/app/public"))
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(diagnostic), "{mode}: {diagnostic}");
+            }
+        }
+
+        let mut demo = reference("demo");
+        demo.mail_capture_root = Some("/var/lib/reference/capture".to_owned());
+        demo.trusted_proxies = None;
+        for secure in [Some(true), None] {
+            let mut settings = framework(&demo);
+            settings.session_secure = secure;
+            let error = validate(&demo, &settings, Path::new("/app/public"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("SESSION_SECURE_COOKIE must be disabled in demo mode."));
+        }
+    }
+
+    #[test]
+    fn demo_requires_a_canonical_http_loopback_origin() {
+        let mut demo = reference("demo");
+        demo.mail_capture_root = Some("/var/lib/reference/capture".to_owned());
+        demo.trusted_proxies = None;
+        for url in [
+            "http://127.0.0.1:8000",
+            "http://127.0.0.1:49152",
+            "http://127.0.0.1:65535",
+            "http://127.0.0.1",
+        ] {
+            assert!(is_canonical_http_loopback_origin(url), "{url} was rejected");
+            demo.app_url = Some(url.to_owned());
+            let mut settings = framework(&demo);
+            settings.url = url.to_owned();
+            assert!(validate(&demo, &settings, Path::new("/app/public")).is_ok());
+        }
+        for url in [
+            "http://reference.example.test:8000",
+            "http://localhost:8000",
+            "http://[::1]:8000",
+            "https://127.0.0.1:8000",
+            "http://127.0.0.1:8000/path",
+            "http://127.0.0.1:8000?x=1",
+            "http://127.0.0.1:8000#fragment",
+            "http://user:validation-only@127.0.0.1:8000",
+            "http://127.0.0.1:8000/",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:80",
+            "http://127.0.0.1:65536",
+        ] {
+            assert!(
+                !is_canonical_http_loopback_origin(url),
+                "{url} was accepted"
+            );
+        }
+
+        // The framework removes a trailing slash, so the original input is
+        // compared with the effective URL.
+        demo.app_url = Some("http://127.0.0.1:8000/".to_owned());
+        let error = validate(&demo, &framework(&demo), Path::new("/app/public"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("APP_URL must be a canonical HTTP loopback origin in demo mode."));
+    }
+
+    #[test]
+    fn deployment_requires_valid_smtp_host_and_sender() {
+        let check = |change: &dyn Fn(&mut Reference, &mut Framework)| {
+            let mut deployment = reference("deployment");
+            let mut settings = framework(&deployment);
+            change(&mut deployment, &mut settings);
+            validate(&deployment, &settings, Path::new("/app/public"))
+                .err()
+                .map(|error| error.to_string())
+        };
+        assert_eq!(check(&|_, _| {}), None);
+
+        let host = "REFERENCE_SMTP_HOST must be a valid DNS host name or IP address.";
+        for value in [
+            "localhost",
+            "smtp.example.test",
+            "SMTP.Example.test",
+            "smtp.example.test.",
+            "mail-1.example.test",
+            "127.0.0.1",
+            "::1",
+            "2001:db8::25",
+        ] {
+            let error = check(&|reference, _| reference.smtp_host = Some(value.to_owned()));
+            assert_eq!(error, None, "{value} was rejected");
+        }
+        let long_label = format!("{}.example.test", "a".repeat(64));
+        let long_name = format!("{}.test", "a.".repeat(125));
+        for value in [
+            "bad host!",
+            "smtp://smtp.example.test",
+            "user@smtp.example.test",
+            "smtp.example.test/path",
+            "smtp.example.test:25",
+            "[::1]",
+            "smtp..example.test",
+            ".smtp.example.test",
+            "smtp.example.test..",
+            "-smtp.example.test",
+            "smtp-.example.test",
+            "999.999.999.999",
+            "192.0.2",
+            "smtp example.test",
+            " smtp.example.test",
+            "smtp.example.test\n",
+            "smtp.\u{e9}xample.test",
+            long_label.as_str(),
+            long_name.as_str(),
+        ] {
+            let error = check(&|reference, _| reference.smtp_host = Some(value.to_owned()))
+                .unwrap_or_else(|| panic!("{value:?} was accepted"));
+            assert!(error.contains(host), "{value:?}: {error}");
+            assert!(!error.contains(value.trim()), "the host was printed");
+        }
+        for value in [None, Some(""), Some("   ")] {
+            let error =
+                check(&|reference, _| reference.smtp_host = value.map(str::to_owned)).unwrap();
+            assert!(error.contains("REFERENCE_SMTP_HOST is required in deployment mode."));
+        }
+
+        let port = "REFERENCE_SMTP_PORT must be a TCP port number.";
+        for value in ["1", "587", "65535"] {
+            let error = check(&|reference, _| reference.smtp_port = Some(value.to_owned()));
+            assert_eq!(error, None, "{value} was rejected");
+        }
+        for value in ["0", "65536", "+1", "-1", " 25", "25 ", "smtp", "2.5"] {
+            let error = check(&|reference, _| reference.smtp_port = Some(value.to_owned()))
+                .unwrap_or_else(|| panic!("{value:?} was accepted"));
+            assert!(error.contains(port), "{value:?}: {error}");
+        }
+
+        let address = "MAIL_FROM_ADDRESS must be a valid sender email address.";
+        for value in ["reference@example.test", "first.last+tag@mail.example.test"] {
+            let error = check(&|reference, settings| {
+                reference.mail_from_address = Some(value.to_owned());
+                settings.from_address = value.to_owned();
+            });
+            assert_eq!(error, None, "{value} was rejected");
+        }
+        for value in [
+            "bad address",
+            "a@",
+            "@example.test",
+            "Display <a@example.test>",
+            "a@example.test, b@example.test",
+            " a@example.test",
+            "a@example.test ",
+            "a@example.test\r\nBcc: b@example.test",
+            "",
+            "   ",
+        ] {
+            let error = check(&|reference, settings| {
+                reference.mail_from_address = Some(value.to_owned());
+                settings.from_address = value.to_owned();
+            })
+            .unwrap_or_else(|| panic!("{value:?} was accepted"));
+            assert!(error.contains(address), "{value:?}: {error}");
+        }
+        let error = check(&|reference, _| reference.mail_from_address = None).unwrap();
+        assert!(error.contains(address));
+        // The effective sender must also be valid.
+        let error = check(&|_, settings| settings.from_address = "bad address".to_owned()).unwrap();
+        assert!(error.contains(address));
+
+        let name = "MAIL_FROM_NAME must be a nonempty sender name without control characters.";
+        for value in ["Reference Application", "R\u{e9}f\u{e9}rence", "A"] {
+            let error = check(&|reference, settings| {
+                reference.mail_from_name = Some(value.to_owned());
+                settings.from_name = Some(value.to_owned());
+            });
+            assert_eq!(error, None, "{value} was rejected");
+        }
+        for value in [
+            "",
+            "   ",
+            "Reference\0App",
+            "Reference\r\nApp",
+            "Reference\tApp",
+        ] {
+            let error = check(&|reference, settings| {
+                reference.mail_from_name = Some(value.to_owned());
+                settings.from_name = Some(value.to_owned());
+            })
+            .unwrap_or_else(|| panic!("{value:?} was accepted"));
+            assert!(error.contains(name), "{value:?}: {error}");
+        }
+        let error = check(&|reference, _| reference.mail_from_name = None).unwrap();
+        assert!(error.contains(name));
+        let error = check(&|_, settings| settings.from_name = None).unwrap();
+        assert!(error.contains(name));
+
+        // The demo keeps its local capture without SMTP sender requirements.
+        let mut demo = reference("demo");
+        demo.mail_capture_root = Some("/var/lib/reference/capture".to_owned());
+        demo.trusted_proxies = None;
+        demo.smtp_host = Some("bad host!".to_owned());
+        assert!(validate(&demo, &framework(&demo), Path::new("/app/public")).is_ok());
     }
 
     #[test]

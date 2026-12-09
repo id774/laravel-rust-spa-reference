@@ -72,11 +72,18 @@ impl ProcessRole {
 /// Fails with a safe diagnostic, which stops the process with a nonzero exit
 /// status.
 pub async fn verify_process(role: ProcessRole) -> laravel::Result<()> {
-    if role.is_long_lived() {
-        check_all().await.map(|_| ())
+    let settings = if role.is_long_lived() {
+        check_all().await?
     } else {
-        check_configuration().map(|_| ())
+        check_configuration()?
+    };
+    // Build the deployment TLS transport once without connecting, so that
+    // invalid TLS parameters stop the process instead of every delivery.
+    if let Some(smtp) = &settings.smtp {
+        crate::mail::SmtpTransport::new(smtp)
+            .map_err(|_| laravel::Error::msg("The SMTP TLS parameters are invalid."))?;
     }
+    Ok(())
 }
 
 /// Validate the settings and the ingress trust registration.

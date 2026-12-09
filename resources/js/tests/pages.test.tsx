@@ -71,7 +71,12 @@ vi.mock('@inertiajs/react', () => ({
   },
 }));
 
+const { router } = await import('@inertiajs/react');
 const { default: Show } = await import('../pages/Requests/Show');
+const { default: Create } = await import('../pages/Requests/Create');
+const { default: Edit } = await import('../pages/Requests/Edit');
+const { default: RequestIndex } = await import('../pages/Requests/Index');
+const { default: ApprovalIndex } = await import('../pages/Approvals/Index');
 const { default: ErrorPage } = await import('../pages/Error');
 const { navigationFor } = await import('../components/Layout');
 
@@ -220,6 +225,71 @@ describe('request detail', () => {
     expect(screen.getByRole('link', { name: 'Load the latest version' }).getAttribute('href')).toBe(
       '/requests/7',
     );
+  });
+});
+
+describe('text input limits', () => {
+  // U+1F600 is one Unicode scalar value and two UTF-16 code units.
+  const text = (count: number) => ` ${'\u{1F600}'.repeat(count)} `;
+  const pagination = { page: 1, perPage: 20, total: 0, lastPage: 1 };
+
+  function enter(label: string, value: string) {
+    const control = screen.getByLabelText(label) as HTMLInputElement | HTMLTextAreaElement;
+    expect(control.hasAttribute('maxlength')).toBe(false);
+    fireEvent.change(control, { target: { value } });
+    expect(control.value).toBe(value);
+  }
+
+  it('accepts server-valid Unicode text without a native length limit', () => {
+    render(<Create />);
+    enter('Title', text(120));
+    enter('Description', text(4000));
+    fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
+    expect(posts).toEqual([
+      { url: '/requests', data: { title: text(120), description: text(4000) } },
+    ]);
+    cleanup();
+
+    render(<Edit request={detail()} />);
+    enter('Title', text(120));
+    enter('Description', text(4000));
+    fireEvent.click(screen.getByRole('button', { name: 'Save draft' }));
+    expect(posts[1]).toEqual({
+      url: '/requests/7',
+      data: { title: text(120), description: text(4000), revision: '3' },
+    });
+    cleanup();
+
+    state.user = { id: '2', name: 'Approver', email: 'approver@example.test', role: 'APPROVER' };
+    render(<Show request={detail({ status: 'SUBMITTED' })} actions={{ ...none, reject: true }} />);
+    enter('Rejection reason', text(1000));
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }));
+    expect(posts[2]).toEqual({
+      url: '/requests/7/reject',
+      data: { reason: text(1000), revision: '3' },
+    });
+    cleanup();
+
+    const query = new URLSearchParams({ q: text(120).trim() }).toString();
+    render(
+      <RequestIndex
+        requests={[]}
+        pagination={pagination}
+        filters={{ q: '', status: null }}
+        canCreate={false}
+      />,
+    );
+    enter('Title contains', text(120));
+    fireEvent.submit(screen.getByRole('search'));
+    expect(vi.mocked(router.visit).mock.lastCall?.[0]).toBe(`/requests?${query}`);
+    cleanup();
+
+    render(
+      <ApprovalIndex requests={[]} pagination={pagination} filters={{ q: '', status: null }} />,
+    );
+    enter('Title contains', text(120));
+    fireEvent.submit(screen.getByRole('search'));
+    expect(vi.mocked(router.visit).mock.lastCall?.[0]).toBe(`/approvals?${query}`);
   });
 });
 
