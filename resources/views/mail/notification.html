@@ -1,0 +1,36 @@
+{#
+  resources/views/mail/notification.html: Request notification email body.
+
+  Description:
+  Renders the HTML part of a request notification. Every value is escaped
+  by the template engine, so request titles and reasons appear as text.
+
+  Author: id774 (More info: https://id774.net)
+  Source Code: https://github.com/id774/laravel-rust-spa-reference
+  License: The GPL version 3, or LGPL version 3 (Dual License).
+  Contact: idnanashi@gmail.com
+
+  Version History:
+  v1.0 2026-12-09
+       Initial release.
+-#}
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <title>{{ summary }}</title>
+    </head>
+    <body>
+        <p>{{ summary }}</p>
+        <table>
+            <tr><th scope="row" align="left">Request</th><td>#{{ request_id }}</td></tr>
+            <tr><th scope="row" align="left">Title</th><td>{{ title }}</td></tr>
+            <tr><th scope="row" align="left">State</th><td>{{ status }}</td></tr>
+            <tr><th scope="row" align="left">Time</th><td>{{ occurred_at }}</td></tr>
+            {% if reason %}
+            <tr><th scope="row" align="left">Reason</th><td>{{ reason }}</td></tr>
+            {% endif %}
+        </table>
+        <p><a href="{{ url }}">View the request after signing in</a></p>
+    </body>
+</html>

@@ -1,0 +1,14 @@
+# rust-toolchain.toml: Pinned Rust toolchain of the repository.
+#
+# Description:
+# Selects Rust 1.99.0 with rustfmt and Clippy for local development and CI.
+#
+# Author: id774 (More info: https://id774.net)
+# Source Code: https://github.com/id774/laravel-rust-spa-reference
+# License: The GPL version 3, or LGPL version 3 (Dual License).
+# Contact: idnanashi@gmail.com
+
+[toolchain]
+channel = "1.99.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
