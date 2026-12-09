@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -40,9 +41,17 @@ pub enum Tls {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Behavior {
     Accept,
+    PauseBeforeAcceptance,
     Transient,
     Permanent,
     Silent,
+}
+
+/// Holds a transport after TLS and DATA until the test releases it.
+#[derive(Default)]
+pub struct DeliveryPause {
+    pub waiting: Notify,
+    pub release: Notify,
 }
 
 /// One message that the endpoint accepted.
@@ -65,6 +74,7 @@ pub struct SmtpServer {
     received: Arc<Mutex<Vec<Received>>>,
     behavior: Arc<Mutex<Behavior>>,
     connections: Arc<Mutex<u32>>,
+    pub delivery_pause: Arc<DeliveryPause>,
     _directory: Directory,
 }
 
@@ -108,18 +118,24 @@ impl SmtpServer {
         let received = Arc::new(Mutex::new(Vec::new()));
         let behavior = Arc::new(Mutex::new(Behavior::Accept));
         let connections = Arc::new(Mutex::new(0));
+        let delivery_pause = Arc::new(DeliveryPause::default());
 
-        let state = (received.clone(), behavior.clone(), connections.clone());
+        let state = (
+            received.clone(),
+            behavior.clone(),
+            connections.clone(),
+            delivery_pause.clone(),
+        );
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
                 let acceptor = acceptor.clone();
-                let (received, behavior, connections) = state.clone();
+                let (received, behavior, connections, pause) = state.clone();
                 *connections.lock().unwrap() += 1;
                 tokio::spawn(async move {
-                    let _ = serve(stream, tls, acceptor, received, behavior).await;
+                    let _ = serve(stream, tls, acceptor, received, behavior, pause).await;
                 });
             }
         });
@@ -131,6 +147,7 @@ impl SmtpServer {
             received,
             behavior,
             connections,
+            delivery_pause,
             _directory: directory,
         }
     }
@@ -154,16 +171,18 @@ async fn serve(
     acceptor: TlsAcceptor,
     received: Arc<Mutex<Vec<Received>>>,
     behavior: Arc<Mutex<Behavior>>,
+    pause: Arc<DeliveryPause>,
 ) -> std::io::Result<()> {
     match tls {
         Tls::Implicit => {
             let stream = acceptor.accept(stream).await?;
-            session(stream, true, &received, &behavior, true).await?;
+            session(stream, true, &received, &behavior, &pause, true).await?;
         }
         Tls::StartTls => {
-            if let Some(stream) = session(stream, false, &received, &behavior, true).await? {
+            if let Some(stream) = session(stream, false, &received, &behavior, &pause, true).await?
+            {
                 let stream = acceptor.accept(stream).await?;
-                session(stream, true, &received, &behavior, false).await?;
+                session(stream, true, &received, &behavior, &pause, false).await?;
             }
         }
     }
@@ -177,6 +196,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     secure: bool,
     received: &Arc<Mutex<Vec<Received>>>,
     behavior: &Arc<Mutex<Behavior>>,
+    pause: &DeliveryPause,
     greet: bool,
 ) -> std::io::Result<Option<S>> {
     let mut stream = BufReader::new(stream);
@@ -228,7 +248,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
             }
         } else if upper.starts_with("RCPT TO") {
             match *behavior.lock().unwrap() {
-                Behavior::Accept | Behavior::Silent => {
+                Behavior::Accept | Behavior::Silent | Behavior::PauseBeforeAcceptance => {
                     to.push(command[8..].trim().to_owned());
                     b"250 2.1.5 Ok\r\n".to_vec()
                 }
@@ -250,6 +270,11 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                     break;
                 }
                 data.push_str(&part);
+            }
+            if current == Behavior::PauseBeforeAcceptance {
+                assert!(secure);
+                pause.waiting.notify_one();
+                pause.release.notified().await;
             }
             received.lock().unwrap().push(Received {
                 from: from.clone(),

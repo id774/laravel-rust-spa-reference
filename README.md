@@ -145,6 +145,10 @@ reports that none are pending. The `workflow` integration tests also check the
 schema of an empty database and a database on which the migrations have already
 run.
 
+The deployment database integration check runs against an isolated Compose
+project with disposable credentials. Run `./tests/deployment-compose.sh` to
+verify role separation, migrations, runtime permissions, and process startup.
+
 ### Local demonstration acceptance
 
 Start the demonstration with `./scripts/demo.sh` and use the three accounts in a
@@ -180,6 +184,65 @@ frontend checks, the Rust checks and tests against a PostgreSQL 17.12 service,
 the release build, the container build, Compose validation, and a start, status
 check, and reset of the local demonstration.
 
+## Deployment database setup
+
+The deployment composition separates database administration, schema migration,
+and ordinary application access. The demonstration does not use these roles.
+Prepare a dedicated PostgreSQL database before starting the deployment.
+
+Copy `.env.example` to an untracked `.env` file and supply the deployment
+settings. Use a bootstrap administrator other than `reference_migrator` or
+`reference_runtime` for `POSTGRES_USER`. Set `DATABASE_URL` to a connection URL
+for `reference_runtime` and `REFERENCE_MIGRATION_DATABASE_URL` to a connection
+URL for `reference_migrator`, using the configured database and the `postgres`
+service host. Use distinct passwords and encode any characters that require
+escaping in a connection URL. Keep the application key and all credentials
+outside version control.
+
+The runtime services and the ordinary tool service require `DATABASE_URL`.
+The migration service requires only its own `REFERENCE_MIGRATION_DATABASE_URL`
+for database access. The other connection URL may be omitted when running
+these services separately. A selected application container refuses to start
+if its own database URL is missing or empty.
+
+Start the database and prepare the roles once, before the initial migration:
+
+```sh
+docker compose up -d --wait postgres
+docker compose exec -T postgres sh -c \
+    'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+    < database/deployment/prepare.sql
+docker compose exec postgres sh -c \
+    'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+```
+
+Run the following commands in the interactive psql session. Enter the passwords
+that correspond to the two connection URLs when prompted.
+
+```text
+\password reference_migrator
+\password reference_runtime
+\q
+```
+
+Run the migration service and apply the runtime grants:
+
+```sh
+docker compose run --rm migrate
+docker compose exec -T postgres sh -c \
+    'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+    < database/deployment/grants.sql
+```
+
+For subsequent migrations, repeat only the migration and grant commands. Do not
+rerun role preparation or remove an existing database volume to apply these
+changes. The ordinary `tool` service uses the runtime login role, not the
+migration login role. Provision the required accounts with
+`reference:create-user` and run `reference:check` through the `tool` service
+before starting the web, worker, and scheduler services. See
+[`doc/DETAILED_DESIGN.md`](doc/DETAILED_DESIGN.md) for the account requirements,
+configuration contract, and operator-managed HTTPS ingress.
+
 ## Specifications
 
 - [Requirements](doc/REQUIREMENTS.md)
@@ -189,11 +252,18 @@ check, and reset of the local demonstration.
 
 ## Primary Branch
 
-The primary branch is `master`.
+This repository uses `master` as its primary branch name.
+
+The name is used solely as a technical identifier, following the long-standing
+convention historically used by Git. It does not express or imply any
+association with racism, slavery, discrimination, or any political or social
+ideology.
 
 ## License
 
-This software is available under either the GNU General Public License version
-3 or the GNU Lesser General Public License version 3. See
-[LICENSE.md](doc/LICENSE.md), [COPYING](doc/COPYING), and
-[COPYING.LESSER](doc/COPYING.LESSER).
+This repository is dual licensed under the
+[GPL version 3](https://www.gnu.org/licenses/gpl-3.0.html) or the
+[LGPL version 3](https://www.gnu.org/licenses/lgpl-3.0.html), at your option.
+For full details, please refer to [doc/LICENSE.md](doc/LICENSE.md). See also
+[doc/COPYING](doc/COPYING) and [doc/COPYING.LESSER](doc/COPYING.LESSER) for the
+complete license texts.

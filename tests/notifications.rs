@@ -567,6 +567,176 @@ async fn an_unresponsive_smtp_server_is_bounded_by_the_transport_timeout() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn dispatch_retries_a_durable_reservation_after_the_queue_insert_fails() {
+    let instance = Instance::demo().await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, DEMO_REQUESTER).await;
+    let request_id = submitted(&mut requester, "Dispatch failure").await;
+    let due = intents(&instance).await;
+    assert_eq!(due.len(), 1);
+    let intent_id = due[0].id;
+    assert_eq!((due[0].status.as_str(), due[0].attempts), ("PENDING", 0));
+    let committed = business_state(&instance).await;
+    assert_eq!(committed, (format!("{request_id}:SUBMITTED:2"), 2));
+    let audit = || {
+        instance
+            .db
+            .text("SELECT jsonb_agg(to_jsonb(a) ORDER BY id)::text FROM audit_records a")
+    };
+    let committed_audit = audit().await.expect("submission audit records");
+    assert_eq!(
+        instance.db.count("SELECT count(*) FROM notification_intents WHERE next_attempt_at <= now() AND dispatch_after <= now()").await,
+        1
+    );
+
+    instance
+        .db
+        .execute(
+            "CREATE FUNCTION reject_job_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'test queue insert failure'; END;
+         $$;
+         CREATE TRIGGER reject_job_insert BEFORE INSERT ON jobs
+         FOR EACH ROW EXECUTE FUNCTION reject_job_insert();",
+        )
+        .await;
+    let earliest = instance
+        .db
+        .text("SELECT clock_timestamp()::text")
+        .await
+        .unwrap();
+    let output = instance.run(&["reference:recover-notifications"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("1 reserved, 0 dispatched, 1 dispatch failures"),
+        "{text}"
+    );
+    assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 0);
+    assert_eq!(intents(&instance).await, due);
+    assert_eq!(business_state(&instance).await, committed);
+    assert_eq!(audit().await.as_deref(), Some(committed_audit.as_str()));
+    assert_eq!(
+        instance
+            .db
+            .count(&format!(
+                "SELECT count(*) FROM notification_intents WHERE id = {intent_id}
+             AND dispatch_after BETWEEN '{earliest}'::timestamptz + interval '2 minutes'
+                                    AND clock_timestamp() + interval '2 minutes'
+             AND abs(extract(epoch FROM dispatch_after - updated_at) - 120) < 0.1"
+            ))
+            .await,
+        1
+    );
+
+    instance
+        .db
+        .execute("DROP TRIGGER reject_job_insert ON jobs")
+        .await;
+    let text = instance.run_ok(&["reference:recover-notifications"]).await;
+    assert!(text.contains("0 reserved, 0 dispatched"), "{text}");
+    assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 0);
+    instance.db.execute(
+        "UPDATE notification_intents SET dispatch_after = clock_timestamp() - interval '1 second'",
+    ).await;
+    let text = instance.run_ok(&["reference:recover-notifications"]).await;
+    assert!(
+        text.contains("1 reserved, 1 dispatched, 0 dispatch failures"),
+        "{text}"
+    );
+    assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 1);
+    instance.work_queue().await;
+    let sent = intent(&instance, intent_id).await;
+    assert_eq!((sent.status.as_str(), sent.attempts), ("SENT", 1));
+    assert!(captured(&instance, intent_id).is_some());
+    assert_eq!(
+        std::fs::read_dir(&instance.capture.path).unwrap().count(),
+        1
+    );
+    assert_eq!(business_state(&instance).await, committed);
+    assert_eq!(audit().await.as_deref(), Some(committed_audit.as_str()));
+    web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_duplicate_worker_skips_an_intent_during_transport_and_after_delivery() {
+    let server = SmtpServer::start(Tls::StartTls).await;
+    server.set_behavior(Behavior::PauseBeforeAcceptance);
+    let instance = smtp_instance(&server, "starttls", &server.ca_file).await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    submitted(&mut requester, "Competing deliveries").await;
+    let intent_id = intents(&instance).await[0].id;
+    instance.run_ok(&["reference:recover-notifications"]).await;
+    let payload = instance.db.text("SELECT payload FROM jobs").await.unwrap();
+    let queue = instance.db.text("SELECT queue FROM jobs").await.unwrap();
+    let duplicate = || async {
+        instance
+            .db
+            .client()
+            .execute(
+                "INSERT INTO jobs (queue, payload, attempts, available_at, created_at)
+             VALUES ($1, $2, 0, now(), now())",
+                &[&queue, &payload],
+            )
+            .await
+            .unwrap();
+    };
+    duplicate().await;
+    let args = ["queue:work", "--max-jobs", "1", "--stop-when-empty"];
+    let mut first = instance.spawn(&args);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        server.delivery_pause.waiting.notified(),
+    )
+    .await
+    .expect("first worker reached the TLS transport");
+    let claim = || {
+        instance
+            .db
+            .text("SELECT claim_token::text FROM notification_intents")
+    };
+    let token = claim()
+        .await
+        .expect("first worker holds the delivery claim");
+    let processing = intent(&instance, intent_id).await;
+    assert_eq!(
+        (processing.status.as_str(), processing.attempts),
+        ("PROCESSING", 1)
+    );
+    assert_eq!(server.connections(), 1);
+    assert!(server.received().is_empty());
+    tokio::time::timeout(Duration::from_secs(10), instance.run_ok(&args))
+        .await
+        .expect("second worker finished while the transport was paused");
+    assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 1);
+    assert_eq!(server.connections(), 1);
+    assert!(server.received().is_empty());
+    assert_eq!(claim().await, Some(token));
+    assert_eq!(intent(&instance, intent_id).await, processing);
+
+    server.delivery_pause.release.notify_one();
+    let status = tokio::time::timeout(Duration::from_secs(10), first.wait())
+        .await
+        .expect("first worker finished")
+        .unwrap();
+    assert!(status.success());
+    let sent = intent(&instance, intent_id).await;
+    assert_eq!((sent.status.as_str(), sent.attempts), ("SENT", 1));
+    assert_eq!(server.received().len(), 1);
+    duplicate().await;
+    instance.work_queue().await;
+    assert_eq!(intent(&instance, intent_id).await, sent);
+    assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 0);
+    assert_eq!(server.connections(), 1);
+    assert_eq!(server.received().len(), 1);
+    web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn claims_are_exclusive_and_interrupted_attempts_are_recovered() {
     let server = SmtpServer::start(Tls::StartTls).await;
     let instance = smtp_instance(&server, "starttls", &server.ca_file).await;
@@ -878,5 +1048,99 @@ async fn the_scheduler_and_worker_deliver_notifications_and_reminders() {
     for process in processes {
         process.stop().await;
     }
+    web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_scheduler_processes_existing_work_once() {
+    let instance = Instance::demo().await;
+    let web = instance.web().await;
+    let log_dir = support::Directory::create("scheduler");
+    let first_log = log_dir.path.join("before.log");
+    let mut scheduler = instance.spawn_logged(&["schedule:work"], &first_log);
+    let reminder_scans = |path: &std::path::Path| {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                line.contains("reference:reminders") && line.contains("Scheduled task finished")
+            })
+            .count()
+    };
+    assert!(
+        eventually(Duration::from_secs(75), || async {
+            reminder_scans(&first_log) >= 1
+        })
+        .await
+    );
+    scheduler.kill().await.unwrap();
+
+    let mut requester = signed_in(&instance, &web, DEMO_REQUESTER).await;
+    let request_id = submitted(&mut requester, "Submitted during scheduler downtime").await;
+    age(&instance, &request_id.to_string(), "61 seconds").await;
+    let committed = business_state(&instance).await;
+    assert_eq!(committed, (format!("{request_id}:SUBMITTED:2"), 2));
+    let pending = intents(&instance).await;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        (pending[0].kind.as_str(), pending[0].status.as_str()),
+        ("SUBMITTED", "PENDING")
+    );
+    assert_eq!(
+        instance.db.count("SELECT count(*) FROM notification_intents WHERE next_attempt_at <= now() AND dispatch_after <= now()").await,
+        1
+    );
+    assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 0);
+    assert!(captured(&instance, pending[0].id).is_none());
+
+    let second_log = log_dir.path.join("after.log");
+    let mut scheduler = instance.spawn_logged(&["schedule:work"], &second_log);
+    let mut worker = instance.spawn(&["queue:work", "--sleep", "1"]);
+    let delivered = eventually(Duration::from_secs(155), || async {
+        reminder_scans(&second_log) >= 2
+            && intents(&instance)
+                .await
+                .iter()
+                .all(|row| row.status == "SENT")
+    })
+    .await;
+    assert!(
+        delivered,
+        "{}",
+        std::fs::read_to_string(second_log).unwrap()
+    );
+    let all = intents(&instance).await;
+    assert_eq!(all.len(), 2);
+    assert_eq!((all[0].id, all[0].attempts), (pending[0].id, 1));
+    let reminder = &all[1];
+    assert_eq!(
+        (
+            reminder.request_id,
+            reminder.kind.as_str(),
+            reminder.recipient.as_str(),
+            reminder.attempts
+        ),
+        (request_id, "REMINDER", DEMO_APPROVER, 1)
+    );
+    assert_eq!(
+        instance
+            .db
+            .text("SELECT occurrence_key FROM notification_intents WHERE kind = 'REMINDER'")
+            .await
+            .as_deref(),
+        Some("first-reminder")
+    );
+    assert_eq!(
+        captured(&instance, reminder.id).unwrap()["to"],
+        json!([DEMO_APPROVER])
+    );
+    assert!(captured(&instance, pending[0].id).is_some());
+    assert_eq!(
+        std::fs::read_dir(&instance.capture.path).unwrap().count(),
+        2
+    );
+    assert_eq!(business_state(&instance).await, committed);
+    scheduler.kill().await.unwrap();
+    worker.kill().await.unwrap();
     web.stop().await;
 }
