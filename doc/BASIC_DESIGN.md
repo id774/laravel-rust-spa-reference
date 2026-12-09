@@ -175,6 +175,81 @@ Laravel Rust database and application facilities directly when those facilities
 express the required semantics. This dependency direction does not require
 additional interfaces or a separate domain framework for every component.
 
+### 5.2 Identity and access
+
+The account and session responsibilities establish the identity used by the
+application. Account provisioning is an operator operation. The browser cannot
+assign a role or select an owner through submitted data.
+
+The identity responsibility verifies credentials and maintains the authenticated
+session through the framework. Authorization uses the persisted identity and
+role. The request and attachment operations apply ownership and lifecycle
+restrictions to the relevant records. These operations do not trust a role or
+permission decision supplied by a page component.
+
+The authentication and authorization boundaries are defined in section 7.
+The detailed design specifies the exact session and request protection rules.
+
+### 5.3 Requests
+
+The request responsibility owns the request record, including its owner,
+content, lifecycle, revision, and associations with attachments and decisions.
+It provides the authorized list, detail, creation, draft editing, and submission
+operations. Search and filtering operate on the readable collection.
+
+A request is created by a Requester and remains editable only while it is an
+owned draft. Submission ends the editable period. The request responsibility
+coordinates the audit and notification intent writes that belong to these
+operations. It does not deliver mail or expose the underlying database model as
+a browser contract.
+
+### 5.4 Approvals
+
+The approval responsibility provides the submitted-request queue and the
+operations that approve or reject a request. An Approver acts on the current
+request record rather than a separate workflow instance. The decision belongs
+to that request and uses its revision and consistency boundary.
+
+The decision operation owns the transition to a terminal state and records the
+actor and time, together with a reason for rejection. It coordinates the
+required audit, decision notification, and cancellation of pending reminders
+within the transaction. The worker handles any external delivery separately.
+
+### 5.5 Attachments
+
+The attachment responsibility owns metadata, file acceptance, authorized
+retrieval, and removal. Metadata identifies the owning request and the private
+storage object. The filesystem stores the bytes, while PostgreSQL determines
+whether a file is available to the application.
+
+Adding or removing an attachment is a mutation of the owning draft. It uses the
+same revision and transaction boundary as other draft operations. Recovery of
+physical storage is distinct from a change to business state. Section 10
+explains this distinction. The detailed design specifies the storage protocol.
+
+### 5.6 Audit
+
+The audit responsibility records committed business mutations and provides the
+read-only administrative history. The owning business operation supplies the
+actor, operation, request, resulting revision, state, and relevant changed data.
+The audit write participates in the transaction of that operation.
+
+The administrative read path queries the persistent audit records. It does not
+reconstruct historical changes from current request data or operational logs.
+Section 12 describes the audit and diagnostic boundaries.
+
+### 5.7 Notifications and scheduling
+
+The notification responsibility owns the durable delivery intent and the
+transition of that intent through dispatch, claim, delivery, and recovery. The
+business operation determines that a notification is required and records its
+intent. The queue worker owns the subsequent delivery attempt and its result.
+
+The scheduling responsibility selects work from persistent eligibility and
+recovery state. It invokes the reminder, dispatch and recovery, and attachment
+cleanup operations. It does not own a separate copy of the business lifecycle
+or introduce another mail retry mechanism. Section 11 describes these flows.
+
 ## 6. Browser-facing architecture
 
 ### 6.1 Navigation and page composition
@@ -239,6 +314,60 @@ separately. Shared components do not maintain a second authorization model. The
 page properties and navigation contract belong to section 4 of the detailed
 design.
 
+### 6.4 Requester screens
+
+| Screen | Responsibility |
+| --- | --- |
+| Request list | Display the caller's requests with title search, state filter, and pagination |
+| Create draft | Accept the initial title and description |
+| Edit draft | Display the editable fields and the current revision |
+| Request detail | Display the content, state, decision, attachments, and permitted draft actions |
+
+The Requester navigates from the list to creation or detail. A successful
+creation or edit leads to the detail page. Submission ends draft editing and
+attachment management, while the authorized read and download paths remain
+available. A stale form leads to the contracted conflict outcome rather than
+an automatic replay of the mutation.
+
+### 6.5 Approver screens
+
+| Screen | Responsibility |
+| --- | --- |
+| Request list | Display submitted and decided requests within the readable collection |
+| Approval queue | Display eligible submitted requests in the specified order |
+| Request detail | Display the request and attachments, with decision controls for eligible requests |
+
+The queue is a view of the request collection, not a separate persisted task
+list. Approving or rejecting operates on the selected request and its current
+revision. A decided request remains readable but is no longer eligible for a
+new decision. The page presents the recorded outcome rather than relying on
+local frontend state to establish the decision.
+
+### 6.6 Administrator screens
+
+| Screen | Responsibility |
+| --- | --- |
+| Request list and detail | Read all requests and their authorized attachment metadata and content |
+| Audit history | Read persisted business operations with filtering and pagination |
+
+The Administrator has a read-only view of the workflow. The absence of mutation
+controls reflects the server permission model. Direct requests to mutation
+routes remain subject to server authorization. No account-management screen or
+workflow administration interface is part of the sample.
+
+### 6.7 Browser contract and screen reconstruction
+
+The server is the authority for routes, page properties, permissions, form
+validation, and operation results. A direct page request and an Inertia visit
+represent the same authorized page. Reloading or revisiting a supported URL
+reconstructs that page from server-provided data.
+
+The browser owns transient form and presentation state. It does not derive
+business authorization from cached user data or maintain a second persistent
+request model. Filter and pagination state belongs to the URL. The detailed
+design defines the browser contract, including the behavior of failed requests,
+form redirects, conflict feedback, and binary downloads.
+
 ## 7. Authentication and authorization
 
 Laravel Rust session authentication, password hashing, and request protection
@@ -291,6 +420,52 @@ determines which forwarded connection information the server may use. The exact
 session, rate-limit, source-address, and response semantics belong to sections 3
 and 4 of the detailed design.
 
+### 7.2 Session and request flow
+
+```text
+Guest browser
+  -> sign-in form
+  -> web request protection and input validation
+  -> database-backed sign-in limiter
+     -> exhausted quota: rate-limit response
+     -> available quota: credential verification
+        -> failure: record failed attempt and return credential error
+        -> success: clear limiter, establish renewed session, open list
+
+Authenticated browser
+  -> session and CSRF middleware as applicable
+  -> persisted identity and role
+  -> authorized application operation
+  -> contracted page, redirect, or download
+```
+
+A denied sign-in attempt cannot establish an authenticated session. The
+limiter is shared through database-backed state. A limiter failure follows the
+unexpected-failure contract. The source address is obtained through the
+framework under the configured ingress trust boundary.
+
+Sign-out invalidates the authenticated session and renews the request protection
+state. The browser does not use an access token kept in its own storage as an
+alternative identity source. The precise order of request evaluation and the
+rate-limit mechanism are owned by the detailed design.
+
+### 7.3 Collection and resource authorization
+
+Collection authorization restricts which requests can be listed or selected.
+Individual authorization applies the same readable boundary to direct page
+visits and attachment retrieval. An attachment is accessed through its owning
+request, not through a storage key supplied by the browser.
+
+Mutation authorization further restricts the actor, ownership, and lifecycle
+state. Those checks remain necessary after the page has been rendered because
+another operation can change the request before the form is submitted. The
+business operation repeats the relevant checks within its transaction.
+
+The response distinguishes coarse role denial, an unreadable resource, invalid
+input, and a conflict involving a readable record. The detailed design owns the
+precedence and exact response for those conditions. This separation prevents
+resource details from being disclosed by a failure response.
+
 ## 8. Persistence model
 
 PostgreSQL stores application records and the persistent framework state needed
@@ -320,6 +495,42 @@ depend on a previously observed request state. The revision is part of the
 business model rather than a frontend-only timestamp. Migrations create both
 business and required framework tables. Initialization and migrations are
 repeatable without resetting ordinary persisted data.
+
+### 8.1 Logical relationships
+
+```text
+User ---- owns -----------------> Request
+User ---- may decide -----------> Request
+Request - contains -------------> Attachment
+Attachment ---------------------> Private file object
+Request - has ------------------> Audit record
+User ---- acts in --------------> Audit record
+Request - has ------------------> Notification intent
+User ---- receives -------------> Notification intent
+```
+
+The request record is the authority for the current lifecycle and decision.
+Attachment metadata describes an available private file. A separate file object
+registry supports recovery before publication and after removal. Audit records
+represent committed historical operations. Notification intents represent
+required external delivery rather than an additional source of business state.
+
+Framework-managed sessions, queue records, and database cache state share the
+PostgreSQL infrastructure but have their own responsibilities. Their contents do
+not replace the application-owned request, audit, and notification records.
+
+### 8.2 Persistence and migration ownership
+
+Application migrations establish the logical business relationships,
+constraints, and indexes defined in the detailed design. Framework migrations
+establish the persistent infrastructure tables used by the selected framework
+configuration.
+The application uses those tables through the responsible mechanisms.
+
+Initialization does not discard existing requests, attachments, audit records,
+or notification intents. The explicit demo reset is a different operational
+procedure. A migration failure prevents the affected composition from becoming
+ready. The detailed design owns the actual schema and migration behavior.
 
 ## 9. Business lifecycle and consistency
 
@@ -388,6 +599,85 @@ the recovery protocol in section 10. Sections 4 and 5 of the detailed design own
 the exact evaluation and transaction sequence, and sections 8 and 9 own the file
 and notification recovery semantics.
 
+### 9.2 Ordinary page and draft flow
+
+```text
+Browser
+  -> web middleware
+  -> identity and access checks
+  -> authorized request query or draft operation
+     -> PostgreSQL query or mutation transaction
+  -> Inertia page or contracted redirect
+  -> browser
+```
+
+A read operation obtains the authorized view without creating a business audit
+record or advancing the revision. Creation assigns the owner from the session
+and persists the initial request and creation audit. Editing checks the
+current draft and expected revision before changing the content and recording
+its audit. Both mutations return their successful outcome only after commit.
+
+### 9.3 Submission flow
+
+```text
+Requester submits the draft and observed revision
+  -> web request evaluation
+  -> request operation
+     -> begin PostgreSQL transaction
+     -> lock the request and recheck access, revision and state
+     -> transition to SUBMITTED and advance the revision
+     -> record the submission audit and notification intents
+     -> commit
+  -> contracted detail redirect
+
+Committed intents -> recovery and dispatch -> worker -> mail transport
+```
+
+The submission freezes the draft and its attachments. The business transaction
+includes the required notification intents for the approval role. A failure to
+persist the required audit or intent prevents the transition from committing.
+A later mail failure does not change the submitted state.
+
+### 9.4 Decision flow
+
+```text
+Approver submits the decision and observed revision
+  -> web request evaluation
+  -> approval operation
+     -> begin PostgreSQL transaction
+     -> lock the request and recheck access, revision and state
+     -> record APPROVED or REJECTED and advance the revision
+     -> record the decision audit and notification intent
+     -> cancel pending reminder intents
+     -> commit
+  -> contracted detail redirect
+```
+
+Rejection supplies the reason required by the contract. The decision transaction
+records one terminal outcome. A competing decision or other stale mutation
+cannot create a second successful transition. Cancellation affects pending
+reminders. An external send that was already claimed may complete under the
+recovery semantics in the detailed design.
+
+### 9.5 Concurrent mutations
+
+The request revision records the version observed by the caller. PostgreSQL
+row locking establishes a consistency boundary for the final checks and writes.
+A mutation that observes a stale revision or disallowed current state does not
+apply a partial change or produce a success audit or notification intent.
+
+| Competing operations | Required architectural outcome |
+| --- | --- |
+| Draft edit and submission | Only one can commit using the same observed revision |
+| Two terminal decisions | Only one can commit the terminal transition |
+| Attachment mutation and submission | Attachment metadata and submission cannot both commit with the same revision |
+| Mutations on unrelated requests | No application-wide request lock is required |
+
+The browser presents the conflict result and lets the caller inspect the
+current record. The server does not automatically repeat a stale mutation. The
+exact failure precedence, revision advancement, and transaction sequence are
+specified in the detailed design.
+
 ## 10. Attachment storage and consistency boundary
 
 The application uses Laravel Rust storage mechanisms with a private persistent
@@ -415,6 +705,52 @@ safe download headers, storage keys, temporary and final object handling,
 cleanup eligibility and retry behavior, and the precise ordering for upload,
 removal, submission, and failure recovery. Filesystem and database consistency
 is not represented as a distributed ACID transaction.
+
+### 10.1 Upload and publication
+
+```text
+Authorized draft and validated file
+  -> committed staging registry record
+  -> lock staging object and write private file
+  -> lock request and recheck current draft and revision
+  -> publish metadata, mark object live, advance revision, record audit
+  -> commit
+```
+
+The staging registry permits recovery if a process stops before publication.
+The file write does not hold the request lock. The final business transaction
+establishes availability only after successful storage and current draft checks.
+If it fails, the unreferenced staging object remains recoverable. An uncertain
+commit result is resolved from durable state rather than immediate deletion.
+
+### 10.2 Download and removal
+
+The download path resolves the readable request and attachment association
+before opening the file. It opens the object under the prescribed read
+boundary and streams it as an authorized download. The database transaction
+does not remain open for the entire transfer.
+
+```text
+Authorized removal
+  -> lock owning request and live registry object
+  -> remove metadata and mark object for deletion
+  -> advance revision and record audit
+  -> commit
+  -> scheduled physical cleanup
+```
+
+Committed removal hides the object immediately through the metadata boundary.
+Physical deletion may complete later without exposing the removed attachment.
+The detailed design specifies file access, response headers, and locking.
+
+### 10.3 Storage recovery
+
+The cleanup operation uses the persistent registry to identify eligible objects.
+It rechecks the registry state and metadata association under the required lock
+before removing a file. An active upload or referenced object is outside its
+cleanup scope. Failed physical deletion remains recoverable through later
+scheduled execution. The application does not use arbitrary directory scans as
+its ordinary recovery mechanism.
 
 ## 11. Notification delivery and scheduled work
 
@@ -466,6 +802,41 @@ downtime, and treatment of an intent already created when a request is decided.
 It shall also define the scheduling of notification recovery and attachment
 cleanup so that failures remain observable without blocking web requests.
 
+### 11.3 Delivery and recovery flow
+
+```text
+Business transaction -> committed notification intent
+  -> reserve dispatch -> database queue job
+  -> worker claims intent -> mail transport
+  -> record delivery result in PostgreSQL
+
+Interrupted dispatch or expired claim
+  -> scheduled recovery -> eligible intent
+```
+
+The intent is authoritative across process boundaries. Dispatch and a queue
+acknowledgement are not evidence of completed delivery. The worker records a
+claim before sending, then finalizes the result using that claim identity.
+Recovery of interrupted work and bounded retry use the same durable state.
+
+A successful external SMTP acceptance followed by an interrupted result write
+can produce another delivery attempt. The reference retains this limitation
+rather than claiming a distributed exactly-once operation. A completed intent
+is not automatically replayed through generic failed-job handling.
+
+### 11.4 Mail and reminder responsibilities
+
+The mail responsibility renders the event snapshot through the framework's
+mailable mechanism. Demo capture and deployment SMTP are different transports
+under the same mail abstraction. They do not determine whether the request
+transition succeeds or whether another attempt is due.
+
+The scheduler selects eligible submitted requests for the reminder occurrence.
+The request and recipient occurrence identity prevents duplicate reminder
+creation. A decision cancels pending reminders. An in-flight attempt follows
+the detailed design's recovery and cancellation rules. Exact recipient,
+content, retry, claim, and schedule rules remain in the detailed design.
+
 ## 12. Logging, audit, and error boundaries
 
 Application logs are structured operational records. Web requests, jobs, and
@@ -507,6 +878,64 @@ inspection. A scheduler interruption is recovered from persisted eligibility and
 delivery state. Operational logging describes these failures without becoming a
 substitute for business history. The detailed design owns the precise error
 precedence, response mapping, and recovery rules.
+
+### 12.2 Audit scope and retention
+
+| Business operation | Recorded change |
+| --- | --- |
+| Create request | Establish the draft and initial business data |
+| Edit draft | Record the changed content and resulting revision |
+| Add or remove attachment | Record the attachment change and resulting revision |
+| Submit request | Record the transition from draft to submitted |
+| Approve request | Record the terminal approval |
+| Reject request | Record the terminal rejection and reason |
+
+The actor, request, occurrence time, resulting revision, and applicable state
+transition belong to the audit record. The detailed design defines the exact
+operation identifiers and change payloads. Reading, searching, and downloading
+are not successful business mutations. Mail delivery attempts and cleanup work
+are operational events rather than additional business audit records.
+
+Audit history remains append-only through ordinary application behavior. The
+administrative view reads those records directly. Operational log rotation
+does not determine the retention of business history. No ordinary application
+operation deletes requests or audit records.
+
+### 12.3 Authentication, authorization, and validation failures
+
+The web and business boundaries classify these failures before reporting an
+operation as successful. A denied request does not reveal the contents of an
+unreadable resource. The browser receives the appropriate sign-in, denial,
+validation, or conflict outcome. The detailed design defines their precedence.
+
+### 12.4 Database and uncertain commit failures
+
+A definite failure of a required business transaction rolls back the related
+business, audit, and intent writes together. A response failure or an unknown
+commit outcome requires inspection of the current record. The application does
+not assert that an uncertain transaction succeeded or rolled back.
+
+### 12.5 File failures
+
+A failed upload cannot publish incomplete attachment metadata. Failed physical
+deletion after committed removal leaves the object eligible for cleanup without
+restoring its availability. A failed download does not return a successful
+empty object. Recovery uses the file registry under the consistency boundary
+in section 10.
+
+### 12.6 Queue, mail, and scheduler failures
+
+A failed dispatch or interrupted claim leaves a durable intent for recovery.
+A delivery failure does not roll back a committed request or decision. A
+scheduler interruption leaves work discoverable through persistent eligibility.
+The worker and scheduled commands record their actual outcomes independently
+of the web response.
+
+### 12.7 Unexpected application failures
+
+Unexpected failures are mapped to safe responses and correlated operational
+logs. The browser does not receive internal exception details. The detailed
+design defines the relevant response, error, and recovery behavior.
 
 ## 13. Configuration and runtime modes
 
@@ -581,6 +1010,45 @@ persistent volumes. They do not implement business operations. The runtime
 configuration and operator commands in sections 10 and 11 of the detailed design
 are authoritative for process startup, readiness, shutdown, and reset.
 
+### 14.2 Local demonstration and runtime image
+
+```text
+Local startup command
+  -> build or reuse application image
+  -> start persistent PostgreSQL
+  -> migrate and provision demo accounts
+  -> check configuration and storage
+  -> start web, worker, and scheduler
+  -> inspect readiness and report local URL
+```
+
+The local demonstration binds the web endpoint to loopback and uses private
+persistent volumes and local mail capture. Its normal stop and restart preserve
+data. Explicit reset removes only the dedicated demo state. The runtime image
+contains the compiled application and built assets, not a required frontend
+development server.
+
+Non-demo deployment uses the same image and application behavior, with explicit
+account provisioning, external configuration and secrets, HTTPS ingress, and
+SMTP delivery. Database and private file persistence are outside the image.
+The documented backup and restoration procedure treats them as an operational
+set and preserves the application key separately.
+
+### 14.3 Health and readiness
+
+| Operational concern | Responsible boundary |
+| --- | --- |
+| Web readiness | Web health route and its required database and storage checks |
+| Queue processing | Worker process status and durable notification intent state |
+| Scheduled work | Scheduler process status and command outcomes |
+| SMTP delivery | Mail transport outcomes recorded through the durable intent |
+
+The web readiness result does not establish that background processing has
+succeeded. External mail delivery remains independent of the ability to commit
+a valid business operation. Health and operational responses do not expose
+credentials or private configuration. Section 11 of the detailed design defines
+the readiness endpoint and operational commands.
+
 ## 15. Verification boundaries
 
 | Verification area | Required evidence |
@@ -636,6 +1104,53 @@ PostgreSQL and the required local substitutes for external effects. The
 implementation policy owns the concrete contributor and CI commands. CI
 validates the application but does not authorize production deployment.
 
+### 15.3 Unit and application rule tests
+
+Unit tests exercise application rules that do not require infrastructure. They
+separate the fixed lifecycle and pure validation decisions from HTTP and
+persistence. Tests of a pure rule do not establish that the server enforces it
+under concurrent changes to persisted data.
+
+### 15.4 HTTP feature and contract tests
+
+HTTP feature tests exercise native middleware, authentication, authorization,
+validation, page rendering, redirects, conflict responses, and attachment
+access. Contract checks compare actual routes, page properties, and response
+semantics with the detailed design. They include direct visits and failure
+precedence rather than only successful navigation.
+
+### 15.5 PostgreSQL integration tests
+
+PostgreSQL tests verify migrations, relational constraints, transactions, row
+locking, revisions, and rollback of required audit and intent writes. Competing
+mutations exercise the actual database consistency boundary. A fake persistence
+layer cannot establish those PostgreSQL guarantees.
+
+### 15.6 File, queue, mail, and scheduler integration tests
+
+File tests exercise private storage, publication, authorized download, removal,
+and recovery. Queue tests exercise real database-backed dispatch and durable
+claim behavior. Mail tests use the specified local capture or controlled local
+SMTP endpoint. Scheduler tests cover eligibility, duplicate suppression, and
+recovery of outstanding work. These tests distinguish business commit from
+external delivery and cleanup outcomes.
+
+### 15.7 Frontend tests
+
+Frontend tests verify the role-sensitive page composition, forms, navigation,
+feedback, and presentation of server-provided data. They verify rendering and
+interaction without treating hidden controls as the security boundary. The
+server and integration tests establish actual authorization and persistence.
+
+### 15.8 Running application acceptance
+
+The acceptance exercise uses the real local composition and all three roles.
+It covers request creation and editing, attachment access, submission, both
+terminal outcomes, captured notifications, scheduled reminders, and read-only
+audit inspection. Restart persistence and the documented demo reset are part
+of the exercise. The detailed design specifies the concrete observations. The
+implementation policy owns the contributor commands and validation convention.
+
 ## 16. Detailed design and contract responsibilities
 
 The detailed design shall specify the following decisions within the boundaries
@@ -678,3 +1193,59 @@ application contracts and security and consistency boundaries. The current
 design does not introduce a BFF, parallel REST API, distributed transaction
 coordinator, service registry, dynamic router, workflow engine, or
 cloud-specific infrastructure to anticipate those extensions.
+
+## 18. Framework and reference ownership
+
+The reference distinguishes framework-owned mechanisms from the application
+material that demonstrates their use.
+
+| Framework and library responsibilities | Reference application responsibilities |
+| --- | --- |
+| Laravel Rust routing, middleware, Inertia, authentication, and request protection | Application routes, role policies, and request operations |
+| Framework database, migration, cache, and session mechanisms | Business schema, lifecycle, consistency boundaries, and account provisioning |
+| Framework queue, console, scheduler, storage, and mail mechanisms | Durable notification intent, recovery, reminder selection, and file lifecycle |
+| React, TypeScript, and Inertia client mechanisms | Application pages, shared presentation, and form interaction |
+
+The example uses native mechanisms where they satisfy the requirements. It does
+not introduce a second framework or require a developer to adopt a generic
+workflow engine. The example business features and local deployment composition
+can be adapted to a different domain within the applicable licensing terms.
+Shared components remain reusable according to their actual responsibilities.
+
+The public reference uses invented domain data and reserved sample identities.
+It remains understandable without private organizational information, internal
+documents, or another repository. The policy defines the publication and
+licensing obligations.
+
+## 19. Architectural invariants
+
+The following properties summarize the architecture defined in this document.
+The requirements, detailed design, and policy retain their respective authority.
+
+1. The reference is one Laravel Rust application with an Inertia, React, and
+   TypeScript client.
+2. The server owns routes, identity, permission decisions, and business state.
+3. Web, worker, and scheduler roles use the same application codebase and
+   persistent infrastructure.
+4. The supported workflow has three roles and a fixed request lifecycle.
+5. PostgreSQL is the authority for business records and relational consistency.
+6. Mutations of an existing request use its revision and consistency boundary.
+7. Required audit and notification intent writes commit with the corresponding
+   business mutation.
+8. External mail and file effects have explicit recovery boundaries outside
+   database atomicity.
+9. Private attachment access requires authorized metadata associated with the
+   owning request.
+10. Durable intent state governs delivery, recovery, and duplicate suppression.
+11. Operational logs remain separate from persistent business audit history.
+12. Demo and non-demo modes use the same business and authorization semantics
+    with distinct provisioning and transport configuration.
+13. The supported deployment is provider-neutral and uses the built application
+    and persistent PostgreSQL and private filesystem storage.
+14. The detailed design owns the concrete browser and application data
+    contracts.
+15. The reference has no independently deployed BFF, parallel REST contract,
+    distributed workflow system, or provider-specific infrastructure.
+
+A deliberate change to an invariant requires a consistent change to the
+responsible specifications. It is not an incidental implementation refactor.
