@@ -298,6 +298,100 @@ async fn uploads_are_validated_by_name_size_and_signature() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn malformed_closing_boundary_does_not_create_an_attachment() {
+    let instance = deployment().await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    let id = create_request(&mut requester, "Files", "Attachments").await;
+
+    let body = |closing: &[u8]| {
+        let mut body = b"--b\r\nContent-Disposition: form-data; name=\"revision\"\r\n\r\n1\r\n\
+--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"quote.pdf\"\r\n\
+Content-Type: application/pdf\r\n\r\n"
+            .to_vec();
+        body.extend_from_slice(&pdf());
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(closing);
+        body
+    };
+    let state = async || {
+        instance
+            .db
+            .text(&format!(
+                "SELECT json_build_array(
+                     (SELECT row_to_json(r) FROM requests r WHERE r.id = {id}),
+                     (SELECT coalesce(json_agg(a ORDER BY a.id), '[]') FROM audit_records a),
+                     (SELECT coalesce(json_agg(t ORDER BY t.id), '[]') FROM attachments t),
+                     (SELECT coalesce(json_agg(f ORDER BY f.storage_key), '[]') FROM file_objects f)
+                 )::text"
+            ))
+            .await
+            .unwrap()
+    };
+
+    // A malformed closing delimiter takes the existing field error path
+    // without storage work or business writes.
+    let before = (state().await, objects(&instance));
+    for closing in [b"--b--garbage".as_slice(), b"--b---", b"--b-- \tjunk\r\n"] {
+        let response = requester
+            .visit(
+                "POST",
+                &format!("/requests/{id}/attachments"),
+                Body::Raw("multipart/form-data; boundary=b".to_owned(), body(closing)),
+            )
+            .await;
+        response.assert_status(303);
+        assert_eq!(response.location(), format!("/requests/{id}"));
+        let shown = detail(&mut requester, id).await;
+        assert!(shown["props"]["errors"]["file"].is_string(), "{shown}");
+        assert_eq!(shown["props"]["request"]["attachments"], json!([]));
+        assert_eq!((state().await, objects(&instance)), before);
+    }
+
+    // The same body with a valid closing delimiter is stored.
+    let response = requester
+        .visit(
+            "POST",
+            &format!("/requests/{id}/attachments"),
+            Body::Raw(
+                "multipart/form-data; boundary=b".to_owned(),
+                body(b"--b--\r\n"),
+            ),
+        )
+        .await;
+    response.assert_status(303);
+    assert_eq!(response.location(), format!("/requests/{id}"));
+    let shown = detail(&mut requester, id).await;
+    assert_eq!(shown["flash"]["feedback"]["kind"], "success", "{shown}");
+    let attachment = &shown["props"]["request"]["attachments"][0];
+    assert_eq!(attachment["name"], "quote.pdf");
+    assert_eq!(attachment["mediaType"], "application/pdf");
+    assert_eq!(attachment["size"], pdf().len());
+    assert_eq!(revision_of(&instance, id).await, 2);
+    let key = key_of(&instance, attachment["id"].as_str().unwrap()).await;
+    assert_eq!(std::fs::read(object_path(&instance, &key)).unwrap(), pdf());
+    assert_eq!(objects(&instance).len(), 1);
+    assert_eq!(
+        instance
+            .db
+            .count("SELECT count(*) FROM file_objects WHERE state = 'LIVE'")
+            .await,
+        1
+    );
+    assert_eq!(
+        instance
+            .db
+            .count(&format!(
+                "SELECT count(*) FROM audit_records WHERE request_id = {id}
+                  AND operation = 'ATTACHMENT_ADDED'"
+            ))
+            .await,
+        1
+    );
+    web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn downloads_are_private_and_authorized() {
     let instance = deployment().await;
     let web = instance.web().await;

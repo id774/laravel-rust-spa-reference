@@ -19,9 +19,11 @@
 //      Initial release.
 
 use std::io::{BufRead, IsTerminal};
+use std::time::Instant;
 
 use laravel::console::{Console, command};
 use laravel::schedule::{self, Schedule};
+use tracing::Instrument;
 
 use crate::config::{Mode, settings};
 use crate::mail::captured_messages;
@@ -260,38 +262,145 @@ async fn run_reminders() -> laravel::Result<notifications::ReminderReport> {
     notifications::create_reminders(settings.reminder_after_seconds).await
 }
 
+/// One scheduled task invocation and its completion event. When the
+/// invocation is dropped before it records an outcome, the event reports an
+/// interrupted invocation. It only writes a log event.
+struct Invocation {
+    correlation_id: String,
+    operation: &'static str,
+    started: Instant,
+    recorded: bool,
+}
+
+impl Invocation {
+    fn start(operation: &'static str) -> Self {
+        Self {
+            correlation_id: laravel::str::uuid().to_string(),
+            operation,
+            started: Instant::now(),
+            recorded: false,
+        }
+    }
+
+    fn span(&self) -> tracing::Span {
+        tracing::info_span!(
+            "scheduled_invocation",
+            correlation_id = %self.correlation_id
+        )
+    }
+
+    /// Mark the outcome as recorded and return the elapsed milliseconds.
+    fn finish(&mut self) -> u64 {
+        self.recorded = true;
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn fail(&mut self, outcome: &'static str, category: &'static str) {
+        let duration_ms = self.finish();
+        tracing::info!(
+            correlation_id = %self.correlation_id,
+            operation = self.operation,
+            task = self.operation,
+            duration_ms,
+            result = outcome,
+            error.category = category,
+            "Scheduled task completed."
+        );
+    }
+}
+
+impl Drop for Invocation {
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.fail("interrupted", "INTERRUPTED");
+        }
+    }
+}
+
+/// The result and safe category of a scan that may partly fail.
+const fn partial(failed: bool, category: &'static str) -> (&'static str, Option<&'static str>) {
+    if failed {
+        ("partial_failure", Some(category))
+    } else {
+        ("completed", None)
+    }
+}
+
 async fn scheduled_reminders() -> laravel::Result<()> {
-    let report = run_reminders().await?;
+    let mut invocation = Invocation::start("reference:reminders");
+    let report = match run_reminders().instrument(invocation.span()).await {
+        Ok(report) => report,
+        Err(error) => {
+            invocation.fail("error", "SCHEDULED_OPERATION_FAILED");
+            return Err(error);
+        }
+    };
+    let duration_ms = invocation.finish();
     tracing::info!(
-        task = "reference:reminders",
+        correlation_id = %invocation.correlation_id,
+        operation = invocation.operation,
+        task = invocation.operation,
+        duration_ms,
+        result = "completed",
         requests = report.requests,
         created = report.created,
-        "Scheduled task finished"
+        "Scheduled task completed."
     );
     Ok(())
 }
 
 async fn scheduled_recovery() -> laravel::Result<()> {
-    let report = notifications::recover_and_dispatch().await?;
+    let mut invocation = Invocation::start("reference:recover-notifications");
+    let report = match notifications::recover_and_dispatch()
+        .instrument(invocation.span())
+        .await
+    {
+        Ok(report) => report,
+        Err(error) => {
+            invocation.fail("error", "SCHEDULED_OPERATION_FAILED");
+            return Err(error);
+        }
+    };
+    let duration_ms = invocation.finish();
+    let (outcome, category) = partial(report.dispatch_failures > 0, "DISPATCH_FAILED");
     tracing::info!(
-        task = "reference:recover-notifications",
+        correlation_id = %invocation.correlation_id,
+        operation = invocation.operation,
+        task = invocation.operation,
+        duration_ms,
+        result = outcome,
+        error.category = category,
         expired = report.expired_claims,
         reserved = report.reserved,
         dispatched = report.dispatched,
         dispatch_failures = report.dispatch_failures,
-        "Scheduled task finished"
+        "Scheduled task completed."
     );
     Ok(())
 }
 
 async fn scheduled_cleanup() -> laravel::Result<()> {
-    let report = attachments::cleanup().await?;
+    let mut invocation = Invocation::start("reference:cleanup-attachments");
+    let report = match attachments::cleanup().instrument(invocation.span()).await {
+        Ok(report) => report,
+        Err(error) => {
+            invocation.fail("error", "SCHEDULED_OPERATION_FAILED");
+            return Err(error);
+        }
+    };
+    let duration_ms = invocation.finish();
+    let (outcome, category) = partial(report.deferred > 0, "STORAGE_UNAVAILABLE");
     tracing::info!(
-        task = "reference:cleanup-attachments",
+        correlation_id = %invocation.correlation_id,
+        operation = invocation.operation,
+        task = invocation.operation,
+        duration_ms,
+        result = outcome,
+        error.category = category,
         removed = report.removed,
         deferred = report.deferred,
         skipped = report.skipped,
-        "Scheduled task finished"
+        "Scheduled task completed."
     );
     Ok(())
 }

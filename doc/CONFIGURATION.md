@@ -159,6 +159,15 @@ Set both credential fields or neither. Certificate or connection failures
 are asynchronous delivery outcomes. They do not by themselves make an
 otherwise valid business mutation fail.
 
+Supply a DNS host name or an IP address for the SMTP host. Use a separate
+numeric port and omit the scheme, credentials, path, and port from the host.
+Provide an explicit valid sender email address and a nonempty display name
+without control characters. The application validates these values and builds
+the selected TLS transport at startup without connecting to the SMTP server.
+A structurally valid configuration can pass readiness even while the mail
+server is unavailable. Actual SMTP connectivity and certificate verification
+are checked during delivery.
+
 ## 4. Secrets and persistent configuration
 
 Generate an application key from 32 random bytes encoded in Base64 with the

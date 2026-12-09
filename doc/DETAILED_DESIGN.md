@@ -247,6 +247,12 @@ or rejection reason. Use bound database parameters and escape the title filter's
 SQL wildcard characters so that it represents a literal case-insensitive
 substring. Do not construct SQL from user input.
 
+Reject U+0000 in the title, description, and rejection reason as a field
+validation error before writing to PostgreSQL. Browser controls must accept
+all strings within the server's trimmed Unicode scalar value limits. Do not
+truncate input or apply a UTF-16 code unit limit to these fields or the title
+filter.
+
 ### 4.3 Page data and presentation
 
 The following wire types describe the application properties rather than the
@@ -574,6 +580,17 @@ capture is a separate persistent store, not an application log channel. An
 unexpected failure can be correlated with the safe error response without
 exposing a stack trace to the browser.
 
+Record an application completion event for each HTTP response, queued delivery
+job execution, and scheduled task invocation at the normal information log
+level. Use the framework request identifier for HTTP and a distinct execution
+identifier for each job or task invocation. Include the operation, outcome,
+and elapsed time in milliseconds as structured fields. Include the HTTP status
+or applicable intent and task identifiers, and a safe category for failures.
+A redirect is an HTTP outcome rather than proof of a business mutation. A
+scheduled scan with deferred cleanup or dispatch failures reports a partial
+failure. Preserve the native framework context and the existing error and
+recovery behavior.
+
 ### 7.4 Audit change payloads
 
 Use the following JSON object keys in `audit_records.changes`, with camelCase
@@ -604,6 +621,11 @@ format. Do not trust the multipart Content-Type alone. Accept case-insensitive
 extensions, and reject an unrecognized or inconsistent type. These checks are
 format identification, not a malware scan or a guarantee that a document is safe
 to open.
+
+Reject a malformed multipart closing boundary before beginning storage work.
+After the closing delimiter, permit an empty remainder or optional space and
+tab padding followed by the end of the body or a CRLF and epilogue. Reject
+other characters on the closing delimiter line.
 
 The original name is the display filename and is at most 255 Unicode scalar
 values. Reject an empty name, `.` or `..`, NUL, control characters, and path
@@ -883,6 +905,14 @@ configuration variable is supported in Laravel Rust.
 | `REFERENCE_SMTP_USERNAME`, `REFERENCE_SMTP_PASSWORD` | Optional pair in deployment, never present in demo |
 | `REFERENCE_REMINDER_AFTER_SECONDS` | Positive integer, default 86400 in deployment and 60 in demo |
 
+The supplied demo composition uses `http://127.0.0.1:8000`. Direct demo
+processes, including isolated integration tests, may use another valid port
+on the same IPv4 loopback address. Require a canonical HTTP origin with no
+credentials, path, trailing slash, query, or fragment. Reject port zero.
+Validate the effective environment, debug setting, session lifetime, cookie
+security, and SameSite policy in both modes at startup and in
+`reference:check`.
+
 Read `REFERENCE_TRUSTED_PROXIES` once through typed application configuration.
 In deployment, split the value at commas, trim surrounding whitespace from each
 entry, and require a nonempty list of literal IPv4 or IPv6 addresses identifying
@@ -907,6 +937,14 @@ status. Do not print configuration secrets or database connection URLs. Do not
 require SMTP reachability for the web process to accept a valid business
 mutation. Validate the SMTP configuration structure at startup, while actual
 SMTP failures remain asynchronous delivery outcomes.
+
+Validate the deployment SMTP host as a DNS host name or an IP address, the port
+as a positive decimal TCP port, and the explicit sender address and name before
+starting the selected process. Construct the selected TLS transport at startup
+without opening a connection. Invalid permanent transport or recipient
+configuration must not enter the recoverable delivery retry cycle. Network
+reachability, peer certificate validation, and SMTP responses remain delivery
+outcomes rather than startup requirements.
 
 ### 10.2 Runtime roles and container image
 

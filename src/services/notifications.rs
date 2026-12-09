@@ -433,7 +433,7 @@ pub async fn claim(intent_id: i64) -> laravel::Result<ClaimOutcome> {
 
         let locked: Option<LockedIntent> = db::query!(
             tx,
-            "SELECT status, attempt_count, next_attempt_at <= clock_timestamp() AS due,
+            "SELECT status, attempt_count, COALESCE(next_attempt_at <= clock_timestamp(), false) AS due,
                     recipient_email, payload
              FROM notification_intents WHERE id = {intent_id} FOR UPDATE"
         )

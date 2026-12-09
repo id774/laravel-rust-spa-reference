@@ -24,9 +24,13 @@
 
 mod support;
 
+use std::collections::BTreeMap;
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use support::{
-    Body, Instance, create_request, detail, feedback, form, mutate, provision, signed_in,
+    Body, Directory, Instance, PASSWORD, Response, create_request, detail, eventually, feedback,
+    form, mutate, provision, signed_in,
 };
 
 const REQUESTER: &str = "requester@reference.test";
@@ -666,6 +670,289 @@ async fn lists_search_filter_and_paginate_the_authorized_collection() {
     }
 }
 
+/// The rows of the requests, audit records, and notification intents, in a
+/// form that compares both their contents and their number.
+async fn business_records(instance: &Instance) -> String {
+    instance
+        .db
+        .text(
+            "SELECT json_build_array(
+                 (SELECT coalesce(json_agg(r ORDER BY r.id), '[]') FROM requests r),
+                 (SELECT coalesce(json_agg(a ORDER BY a.id), '[]') FROM audit_records a),
+                 (SELECT coalesce(json_agg(n ORDER BY n.id), '[]') FROM notification_intents n)
+             )::text",
+        )
+        .await
+        .unwrap()
+}
+
+/// A string of supplementary plane characters, each of which is one Unicode
+/// scalar value and two UTF-16 code units, with surrounding spaces.
+fn wide(count: usize) -> String {
+    format!("  {}  ", "\u{20BB7}".repeat(count))
+}
+
+fn query(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unicode_text_limits_apply_after_trimming() {
+    let instance = deployment().await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    let mut approver = signed_in(&instance, &web, APPROVER).await;
+
+    // Creation accepts the limits after trimming and rejects one more.
+    let id = create_request(&mut requester, &wide(120), &wide(4000)).await;
+    let request = &detail(&mut requester, id).await["props"]["request"];
+    assert_eq!(request["title"], wide(120).trim());
+    assert_eq!(request["description"], wide(4000).trim());
+    let before = business_records(&instance).await;
+    for (title, description, field) in [
+        (wide(121), wide(4000), "title"),
+        (wide(120), wide(4001), "description"),
+    ] {
+        let response = mutate(
+            &mut requester,
+            "POST",
+            "/requests",
+            json!({"title": title, "description": description}),
+        )
+        .await;
+        response.assert_status(303);
+        assert_eq!(response.location(), "/requests/create");
+        let errors = requester
+            .visit("GET", "/requests/create", Body::Empty)
+            .await
+            .page()["props"]["errors"]
+            .clone();
+        assert!(errors[field].is_string(), "{field}: {errors}");
+        assert_eq!(errors.as_object().unwrap().len(), 1, "{errors}");
+        assert_eq!(business_records(&instance).await, before);
+    }
+
+    // Editing follows the same limits.
+    for (title, description, field) in [
+        (wide(121), wide(4000), "title"),
+        (wide(120), wide(4001), "description"),
+    ] {
+        let response = mutate(
+            &mut requester,
+            "PATCH",
+            &format!("/requests/{id}"),
+            json!({"title": title, "description": description, "revision": "1"}),
+        )
+        .await;
+        response.assert_status(303);
+        assert_eq!(response.location(), format!("/requests/{id}/edit"));
+        let errors = requester
+            .visit("GET", &format!("/requests/{id}/edit"), Body::Empty)
+            .await
+            .page()["props"]["errors"]
+            .clone();
+        assert!(errors[field].is_string(), "{field}: {errors}");
+        assert_eq!(errors.as_object().unwrap().len(), 1, "{errors}");
+        assert_eq!(business_records(&instance).await, before);
+    }
+    let title = format!("{}x", wide(119).trim());
+    mutate(
+        &mut requester,
+        "PATCH",
+        &format!("/requests/{id}"),
+        json!({"title": format!(" {title} "), "description": wide(4000), "revision": "1"}),
+    )
+    .await
+    .assert_status(303);
+    let request = &detail(&mut requester, id).await["props"]["request"];
+    assert_eq!(request["title"], title);
+    assert_eq!(request["description"], wide(4000).trim());
+    assert_eq!(request["revision"], "2");
+    mutate(
+        &mut requester,
+        "POST",
+        &format!("/requests/{id}/submit"),
+        json!({"revision": "2"}),
+    )
+    .await
+    .assert_status(303);
+
+    // The title filter accepts 120 values after trimming on both lists and
+    // rejects 121 values with HTTP 400.
+    let filter = format!("  {}  ", wide(119).trim());
+    for (client, path) in [(&mut requester, "/requests"), (&mut approver, "/approvals")] {
+        let found = client
+            .visit("GET", &format!("{path}?q={}", query(&filter)), Body::Empty)
+            .await;
+        found.assert_status(200);
+        let found = found.page();
+        assert_eq!(found["props"]["filters"]["q"], filter.trim());
+        assert_eq!(found["props"]["pagination"]["total"], 1, "{path}");
+        assert_eq!(found["props"]["requests"][0]["id"], id.to_string());
+        let found = client
+            .visit(
+                "GET",
+                &format!("{path}?q={}", query(&wide(120))),
+                Body::Empty,
+            )
+            .await;
+        found.assert_status(200);
+        assert_eq!(found.page()["props"]["pagination"]["total"], 0, "{path}");
+        let response = client
+            .visit(
+                "GET",
+                &format!("{path}?q={}", query(&wide(121))),
+                Body::Empty,
+            )
+            .await;
+        response.assert_status(400);
+        assert_eq!(response.page()["props"]["status"], 400);
+    }
+
+    // The rejection reason accepts 1000 values after trimming.
+    let before = business_records(&instance).await;
+    let response = mutate(
+        &mut approver,
+        "POST",
+        &format!("/requests/{id}/reject"),
+        json!({"revision": "3", "reason": wide(1001)}),
+    )
+    .await;
+    response.assert_status(303);
+    assert_eq!(response.location(), format!("/requests/{id}"));
+    let shown = detail(&mut approver, id).await;
+    assert!(shown["props"]["errors"]["reason"].is_string());
+    assert_eq!(shown["props"]["request"]["status"], "SUBMITTED");
+    assert_eq!(business_records(&instance).await, before);
+    mutate(
+        &mut approver,
+        "POST",
+        &format!("/requests/{id}/reject"),
+        json!({"revision": "3", "reason": wide(1000)}),
+    )
+    .await
+    .assert_status(303);
+    let request = &detail(&mut approver, id).await["props"]["request"];
+    assert_eq!(request["status"], "REJECTED");
+    assert_eq!(request["revision"], "4");
+    assert_eq!(request["decision"]["reason"], wide(1000).trim());
+    assert_eq!(
+        instance
+            .db
+            .count(&format!(
+                "SELECT count(*) FROM audit_records WHERE request_id = {id}"
+            ))
+            .await,
+        4
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn null_characters_return_field_errors_without_business_writes() {
+    let instance = deployment().await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    let mut approver = signed_in(&instance, &web, APPROVER).await;
+
+    let draft = create_request(&mut requester, "Draft", "Draft body").await;
+    let submitted = create_request(&mut requester, "Submitted", "Submitted body").await;
+    mutate(
+        &mut requester,
+        "POST",
+        &format!("/requests/{submitted}/submit"),
+        json!({"revision": "1"}),
+    )
+    .await
+    .assert_status(303);
+
+    let nul = "Before\u{0}after";
+    let cases = [
+        (
+            "POST",
+            "/requests".to_owned(),
+            json!({"title": nul, "description": "Valid"}),
+            "/requests/create".to_owned(),
+            "title",
+        ),
+        (
+            "POST",
+            "/requests".to_owned(),
+            json!({"title": "Valid", "description": nul}),
+            "/requests/create".to_owned(),
+            "description",
+        ),
+        (
+            "PATCH",
+            format!("/requests/{draft}"),
+            json!({"title": nul, "description": "Valid", "revision": "1"}),
+            format!("/requests/{draft}/edit"),
+            "title",
+        ),
+        (
+            "PATCH",
+            format!("/requests/{draft}"),
+            json!({"title": "Valid", "description": nul, "revision": "1"}),
+            format!("/requests/{draft}/edit"),
+            "description",
+        ),
+        (
+            "POST",
+            format!("/requests/{submitted}/reject"),
+            json!({"reason": nul, "revision": "2"}),
+            format!("/requests/{submitted}"),
+            "reason",
+        ),
+    ];
+    let before = business_records(&instance).await;
+    for (method, path, body, page, field) in cases {
+        let client = if field == "reason" {
+            &mut approver
+        } else {
+            &mut requester
+        };
+        let response = mutate(client, method, &path, body).await;
+        response.assert_status(303);
+        assert_eq!(response.location(), page, "{method} {path} {field}");
+        let shown = client.visit("GET", &page, Body::Empty).await;
+        shown.assert_status(200);
+        let errors = &shown.page()["props"]["errors"];
+        assert_eq!(
+            errors[field],
+            format!("The {field} field must not contain a null character."),
+            "{method} {path}"
+        );
+        assert_eq!(errors.as_object().unwrap().len(), 1, "{errors}");
+        assert_eq!(business_records(&instance).await, before, "{method} {path}");
+    }
+
+    // The same requests succeed with valid values.
+    create_request(&mut requester, "Valid", "Valid").await;
+    mutate(
+        &mut requester,
+        "PATCH",
+        &format!("/requests/{draft}"),
+        json!({"title": "Valid", "description": "Line 1\n\tLine 2", "revision": "1"}),
+    )
+    .await
+    .assert_status(303);
+    assert_eq!(
+        detail(&mut requester, draft).await["props"]["request"]["description"],
+        "Line 1\n\tLine 2"
+    );
+    mutate(
+        &mut approver,
+        "POST",
+        &format!("/requests/{submitted}/reject"),
+        json!({"reason": "Over budget", "revision": "2"}),
+    )
+    .await
+    .assert_status(303);
+    assert_eq!(
+        detail(&mut approver, submitted).await["props"]["request"]["status"],
+        "REJECTED"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_health_route_reports_readiness_without_details() {
     let instance = deployment().await;
@@ -699,4 +986,246 @@ async fn the_health_route_reports_readiness_without_details() {
     std::fs::remove_file(&instance.storage.path).unwrap();
     std::fs::create_dir_all(&instance.storage.path).unwrap();
     client.get("/up").await.assert_status(200);
+}
+
+/// The structured fields of each event with the message in a standard error
+/// log, in the native text or JSON format.
+fn completion_events(log: &str, message: &str) -> Vec<BTreeMap<String, Value>> {
+    log.lines()
+        .filter(|line| line.contains(message))
+        .map(|line| {
+            if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(line) {
+                assert_eq!(object["message"], message, "{line}");
+                let fields = object["fields"]
+                    .as_object()
+                    .expect("structured JSON fields");
+                return fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect();
+            }
+            text_fields(line.split_once(message).unwrap().1)
+        })
+        .collect()
+}
+
+/// The `name=value` fields that follow the message on a native text line.
+/// Quoted values are strings and bare numbers are numbers.
+fn text_fields(text: &str) -> BTreeMap<String, Value> {
+    let mut fields = BTreeMap::new();
+    let mut rest = text.trim_start();
+    while let Some((name, after)) = rest.split_once('=') {
+        let (value, remaining) = if let Some(quoted) = after.strip_prefix('"') {
+            let mut end = 0;
+            let mut escaped = false;
+            for (index, character) in quoted.char_indices() {
+                match character {
+                    '\\' if !escaped => escaped = true,
+                    '"' if !escaped => {
+                        end = index;
+                        break;
+                    }
+                    _ => escaped = false,
+                }
+            }
+            (Value::String(quoted[..end].to_owned()), &quoted[end + 1..])
+        } else {
+            let end = after.find(' ').unwrap_or(after.len());
+            let bare = &after[..end];
+            let value = bare
+                .parse::<u64>()
+                .map_or_else(|_| Value::String(bare.to_owned()), Value::from);
+            (value, &after[end..])
+        };
+        fields.insert(name.trim().to_owned(), value);
+        rest = remaining.trim_start();
+    }
+    fields
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_completion_logs_correlate_with_responses() {
+    const TITLE: &str = "Canary title 5d81";
+    const DESCRIPTION: &str = "Canary description 0c47";
+    const QUERY: &str = "canaryquery3e19";
+
+    for json_format in [false, true] {
+        let mut instance = deployment().await;
+        if json_format {
+            instance.set("LOG_FORMAT", "json");
+        }
+        let logs = Directory::create("http-logs");
+        let (stdout, stderr) = (logs.path.join("stdout.log"), logs.path.join("stderr.log"));
+        let web = instance.web_separated(&stdout, &stderr).await;
+        let mut guest = instance.client(&web);
+        let mut requester = signed_in(&instance, &web, REQUESTER).await;
+        let mut approver = signed_in(&instance, &web, APPROVER).await;
+        let id = create_request(&mut requester, "Logged", "Logged draft").await;
+
+        // Each response, with the expected method, result, and category.
+        let mut observed: Vec<(Response, &str, &str, Option<&str>)> = Vec::new();
+        observed.push((guest.get("/up").await, "GET", "completed", None));
+        observed.push((guest.get("/requests").await, "GET", "redirected", None));
+        let path = format!("/requests?q={QUERY}");
+        let response = requester.visit("GET", &path, Body::Empty).await;
+        observed.push((response, "GET", "completed", None));
+        let body = json!({ "title": TITLE, "description": DESCRIPTION });
+        let response = mutate(&mut requester, "POST", "/requests", body).await;
+        observed.push((response, "POST", "redirected", None));
+        let response = mutate(
+            &mut approver,
+            "POST",
+            "/requests/999999/submit",
+            json!({"revision": "1"}),
+        )
+        .await;
+        observed.push((response, "POST", "rejected", Some("FORBIDDEN")));
+        let response = requester
+            .visit("GET", "/requests/999999", Body::Empty)
+            .await;
+        observed.push((response, "GET", "rejected", Some("NOT_FOUND")));
+        let response = requester.visit("GET", "/api/requests", Body::Empty).await;
+        observed.push((response, "GET", "rejected", Some("NOT_FOUND")));
+        let response = requester
+            .visit("GET", "/requests?page=0", Body::Empty)
+            .await;
+        observed.push((response, "GET", "rejected", Some("INVALID_REQUEST")));
+        requester.csrf = false;
+        let response = requester
+            .send(
+                "POST",
+                "/requests",
+                &[("X-XSRF-TOKEN", "forged")],
+                form(&[("title", TITLE), ("description", DESCRIPTION)]),
+            )
+            .await;
+        requester.csrf = true;
+        assert!(response.header("x-csrf-error").is_some());
+        observed.push((response, "POST", "rejected", Some("FORBIDDEN")));
+
+        // A controlled database failure renders the safe Error page.
+        instance
+            .db
+            .execute(
+                "CREATE FUNCTION fail_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION 'injected audit failure'; END; $$;
+                 CREATE TRIGGER fail_audit BEFORE INSERT ON audit_records
+                     FOR EACH ROW EXECUTE FUNCTION fail_audit();",
+            )
+            .await;
+        let response = mutate(
+            &mut requester,
+            "POST",
+            &format!("/requests/{id}/submit"),
+            json!({"revision": "1"}),
+        )
+        .await;
+        instance
+            .db
+            .execute("DROP TRIGGER fail_audit ON audit_records; DROP FUNCTION fail_audit();")
+            .await;
+        let failed_page = response.page();
+        assert_eq!(failed_page["component"], "Error");
+        observed.push((response, "POST", "failed", Some("HTTP_SERVER_ERROR")));
+
+        // Unavailable private storage makes the health route unavailable.
+        std::fs::remove_dir_all(&instance.storage.path).unwrap();
+        std::fs::write(&instance.storage.path, b"not a directory").unwrap();
+        let response = guest.get("/up").await;
+        std::fs::remove_file(&instance.storage.path).unwrap();
+        std::fs::create_dir_all(&instance.storage.path).unwrap();
+        observed.push((response, "GET", "failed", Some("SERVICE_UNAVAILABLE")));
+
+        let expected_statuses: Vec<u16> = observed.iter().map(|(r, ..)| r.status).collect();
+        assert_eq!(
+            expected_statuses,
+            vec![200, 302, 200, 303, 403, 404, 404, 400, 403, 500, 503]
+        );
+        let ids: Vec<String> = observed
+            .iter()
+            .map(|(response, ..)| {
+                response
+                    .header("x-request-id")
+                    .expect("a request ID header")
+                    .to_owned()
+            })
+            .collect();
+        let read = || std::fs::read_to_string(&stderr).unwrap();
+        let last = ids.last().unwrap().clone();
+        assert!(
+            eventually(Duration::from_secs(10), || {
+                let last = last.clone();
+                async move { read().contains(&last) }
+            })
+            .await,
+            "{}",
+            read()
+        );
+        web.stop().await;
+        let log = read();
+        let events = completion_events(&log, "HTTP request completed.");
+
+        // Every completion has the required fields, the response ID, and no
+        // duplicate.
+        for event in &events {
+            for name in [
+                "correlation_id",
+                "operation",
+                "method",
+                "status",
+                "result",
+                "duration_ms",
+            ] {
+                assert!(event.contains_key(name), "{name} missing in {event:?}");
+            }
+            assert_eq!(event["operation"], "http.request");
+            assert!(event["duration_ms"].is_u64(), "{event:?}");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for event in &events {
+            assert!(
+                seen.insert(event["correlation_id"].as_str().unwrap().to_owned()),
+                "duplicate completion {event:?}"
+            );
+        }
+        for ((response, method, result, category), id) in observed.iter().zip(&ids) {
+            let matching: Vec<_> = events
+                .iter()
+                .filter(|event| event["correlation_id"] == id.as_str())
+                .collect();
+            assert_eq!(matching.len(), 1, "{id}: {log}");
+            let event = matching[0];
+            assert_eq!(event["status"], u64::from(response.status), "{event:?}");
+            assert_eq!(event["method"], *method, "{event:?}");
+            assert_eq!(event["result"], *result, "{event:?}");
+            assert_eq!(
+                event.get("error.category").and_then(Value::as_str),
+                *category,
+                "{event:?}"
+            );
+        }
+        assert_eq!(
+            failed_page["props"]["correlationId"],
+            ids[9].as_str(),
+            "the Error page and the log share the request ID"
+        );
+
+        // No content, credential, or connection detail reaches either stream.
+        let output = format!("{log}{}", std::fs::read_to_string(&stdout).unwrap());
+        let mut canaries = vec![
+            TITLE.to_owned(),
+            DESCRIPTION.to_owned(),
+            QUERY.to_owned(),
+            REQUESTER.to_owned(),
+            APPROVER.to_owned(),
+            PASSWORD.to_owned(),
+            instance.env["APP_KEY"].clone(),
+            instance.env["DATABASE_URL"].clone(),
+            "postgres://".to_owned(),
+        ];
+        canaries.extend(requester.cookies.values().cloned());
+        for canary in canaries {
+            assert!(!output.contains(&canary), "{canary:?} leaked: {output}");
+        }
+    }
 }
