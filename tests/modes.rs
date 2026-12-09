@@ -1,0 +1,493 @@
+// tests/modes.rs: Mode, configuration, command, and persistence tests.
+//
+// Description:
+// Exercises the compiled application binary in demo and deployment modes:
+// demo account seeding, deployment account provisioning and its validation,
+// mode-restricted commands, account invariants, configuration and readiness
+// failures of the web role and the check command, safe diagnostics, and
+// persistence of sessions, requests, and attachments across a restart.
+//
+// Test:
+// TEST_DATABASE_URL=postgres://... cargo test --locked --test modes
+//
+// Requirements:
+// A PostgreSQL 17 server that the test account may create databases on.
+//
+// Author: id774 (More info: https://id774.net)
+// Source Code: https://github.com/id774/laravel-rust-spa-reference
+// License: The GPL version 3, or LGPL version 3 (Dual License).
+// Contact: idnanashi@gmail.com
+//
+// Version History:
+// v1.0 2026-12-09
+//      Initial release.
+
+mod support;
+
+use std::process::Output;
+
+use serde_json::json;
+use support::{
+    Body, Instance, Mode, PASSWORD, Part, create_request, detail, pdf, sign_in, signed_in,
+};
+
+const REQUESTER: &str = "requester@reference.test";
+
+/// Environment changes: a value to set, or `None` to unset the key.
+type Changes<'a> = Vec<(&'a str, Option<&'a str>)>;
+
+fn combined(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// Require a failed exit with a diagnostic that mentions the expected text
+/// and no secret.
+fn refused(output: &Output, expected: &str) -> String {
+    let text = combined(output);
+    assert!(!output.status.success(), "unexpected success: {text}");
+    assert!(text.contains(expected), "expected {expected:?} in {text}");
+    assert!(
+        !text.contains("devpass"),
+        "the database password leaked: {text}"
+    );
+    assert!(
+        !text.contains("postgres://"),
+        "the database URL leaked: {text}"
+    );
+    text
+}
+
+async fn create_user(instance: &Instance, args: &[&str], password: &str) -> Output {
+    let mut all = vec!["reference:create-user"];
+    all.extend_from_slice(args);
+    instance
+        .run_with_input(&all, &format!("{password}\n"))
+        .await
+}
+
+/// Start the web role and expect it to stop with a failure.
+async fn web_refuses(instance: &Instance, expected: &str) {
+    let port = instance.port.to_string();
+    let output = instance
+        .run(&["serve", "--host", "127.0.0.1", "--port", &port])
+        .await;
+    refused(&output, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn demo_accounts_are_seeded_and_verified() {
+    let instance = Instance::configure(Mode::Demo, &[]).await;
+
+    // Before migrations, readiness fails.
+    refused(&instance.run(&["reference:check"]).await, "migrations");
+    instance.migrate().await;
+    let rerun = instance.run_ok(&["migrate", "--force"]).await;
+    assert!(rerun.contains("No pending migrations"), "{rerun}");
+
+    // Before seeding, the account invariants fail.
+    refused(&instance.run(&["reference:check"]).await, "each role");
+    web_refuses(&instance, "each role").await;
+
+    let first = instance.run_ok(&["reference:seed-demo"]).await;
+    assert!(first.contains("3 created, 0 verified"), "{first}");
+    let second = instance.run_ok(&["reference:seed-demo"]).await;
+    assert!(second.contains("0 created, 3 verified"), "{second}");
+    let check = instance.run_ok(&["reference:check"]).await;
+    assert!(
+        check.contains("The demo configuration is ready."),
+        "{check}"
+    );
+    assert_eq!(
+        instance
+            .db
+            .count("SELECT count(*) FROM users WHERE is_demo AND email LIKE '%@example.test'")
+            .await,
+        3
+    );
+
+    // Deployment-only and demo-only commands.
+    let output = create_user(
+        &instance,
+        &[
+            "--email",
+            "new@reference.test",
+            "--name",
+            "New",
+            "--role",
+            "REQUESTER",
+        ],
+        PASSWORD,
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(2), "{}", combined(&output));
+    let listed = instance.run_ok(&["reference:demo-deliveries"]).await;
+    assert!(listed.contains("Intent"), "{listed}");
+
+    // Provisioning rejects a modified demo account without attempting to
+    // restore it.
+    instance
+        .db
+        .execute("UPDATE users SET name = 'Changed' WHERE email = 'approver@example.test'")
+        .await;
+    refused(
+        &instance.run(&["reference:seed-demo"]).await,
+        "does not match",
+    );
+    instance
+        .db
+        .execute("UPDATE users SET name = 'Demo Approver' WHERE email = 'approver@example.test'")
+        .await;
+
+    // Demo account provisioning and readiness checks reject a demo database
+    // that contains a non-demo account.
+    instance
+        .db
+        .execute(
+            "INSERT INTO users (email, name, password, role, is_demo, created_at, updated_at)
+             SELECT 'extra@reference.test', 'Extra', password, 'REQUESTER', false, now(), now()
+             FROM users LIMIT 1",
+        )
+        .await;
+    refused(&instance.run(&["reference:seed-demo"]).await, "non-demo");
+    refused(&instance.run(&["reference:check"]).await, "non-demo");
+    web_refuses(&instance, "non-demo").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deployment_accounts_are_validated_and_provisioned() {
+    let instance = Instance::configure(
+        Mode::Deployment,
+        &[("REFERENCE_TRUSTED_PROXIES", "192.0.2.10")],
+    )
+    .await;
+    instance.migrate().await;
+
+    // Demo seeding and demo delivery inspection are refused.
+    refused(
+        &instance.run(&["reference:seed-demo"]).await,
+        "only available in demo mode",
+    );
+    assert_eq!(instance.db.count("SELECT count(*) FROM users").await, 0);
+    let deliveries = instance.run(&["reference:demo-deliveries"]).await;
+    assert_eq!(deliveries.status.code(), Some(2));
+
+    // Invalid input causes the command to exit with code 2, report all safe
+    // validation messages, and store no account.
+    let cases: [(&[&str], &str, &str); 7] = [
+        (
+            &[
+                "--email",
+                "not an email",
+                "--name",
+                "N",
+                "--role",
+                "REQUESTER",
+            ],
+            PASSWORD,
+            "valid ASCII email",
+        ),
+        (
+            &[
+                "--email",
+                "Requester@Example.test",
+                "--name",
+                "N",
+                "--role",
+                "REQUESTER",
+            ],
+            PASSWORD,
+            "reserved demo identifier",
+        ),
+        (
+            &[
+                "--email",
+                "a@reference.test",
+                "--name",
+                "   ",
+                "--role",
+                "REQUESTER",
+            ],
+            PASSWORD,
+            "1 to 100 characters",
+        ),
+        (
+            &[
+                "--email",
+                "a@reference.test",
+                "--name",
+                &"n".repeat(101),
+                "--role",
+                "REQUESTER",
+            ],
+            PASSWORD,
+            "1 to 100 characters",
+        ),
+        (
+            &[
+                "--email",
+                "a@reference.test",
+                "--name",
+                "N",
+                "--role",
+                "OWNER",
+            ],
+            PASSWORD,
+            "REQUESTER, APPROVER, or ADMINISTRATOR",
+        ),
+        (
+            &[
+                "--email",
+                "a@reference.test",
+                "--name",
+                "N",
+                "--role",
+                "REQUESTER",
+            ],
+            "short pass1",
+            "between 12 and 72",
+        ),
+        (
+            &[
+                "--email",
+                "a@reference.test",
+                "--name",
+                "N",
+                "--role",
+                "REQUESTER",
+            ],
+            &"p".repeat(73),
+            "between 12 and 72",
+        ),
+    ];
+    for (args, password, expected) in cases {
+        let output = create_user(&instance, args, password).await;
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let text = combined(&output);
+        assert!(text.contains(expected), "{args:?}: {text}");
+        assert!(!text.contains(password), "the password was echoed");
+    }
+    assert_eq!(instance.db.count("SELECT count(*) FROM users").await, 0);
+
+    // Before provisioning, readiness fails.
+    refused(&instance.run(&["reference:check"]).await, "each role");
+    web_refuses(&instance, "each role").await;
+
+    // A valid account is stored with a normalized email and a password
+    // hash, never the password.
+    let output = create_user(
+        &instance,
+        &[
+            "--email",
+            "  New.Requester@Reference.TEST ",
+            "--name",
+            "  Nina New  ",
+            "--role",
+            "REQUESTER",
+        ],
+        PASSWORD,
+    )
+    .await;
+    assert!(output.status.success(), "{}", combined(&output));
+    assert!(!combined(&output).contains(PASSWORD));
+    let stored = instance
+        .db
+        .rows("SELECT email, name, role, is_demo, password FROM users")
+        .await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0].get::<_, String>(0),
+        "new.requester@reference.test"
+    );
+    assert_eq!(stored[0].get::<_, String>(1), "Nina New");
+    assert_eq!(stored[0].get::<_, String>(2), "REQUESTER");
+    assert!(!stored[0].get::<_, bool>(3));
+    assert_ne!(stored[0].get::<_, String>(4), PASSWORD);
+
+    // Provisioning with a duplicate email address fails without creating a
+    // second database record.
+    let output = create_user(
+        &instance,
+        &[
+            "--email",
+            "new.requester@reference.test",
+            "--name",
+            "Again",
+            "--role",
+            "APPROVER",
+        ],
+        PASSWORD,
+    )
+    .await;
+    refused(&output, "already exists");
+    assert_eq!(instance.db.count("SELECT count(*) FROM users").await, 1);
+
+    // With every role present, readiness passes and the account signs in.
+    instance.provision_deployment_accounts().await;
+    let check = instance.run_ok(&["reference:check"]).await;
+    assert!(
+        check.contains("The deployment configuration is ready."),
+        "{check}"
+    );
+    let web = instance.web().await;
+    let mut client = instance.client(&web);
+    let response = sign_in(&mut client, "new.requester@reference.test", PASSWORD).await;
+    response.assert_status(303);
+    assert_eq!(response.location(), "/requests");
+    web.stop().await;
+
+    // Demo accounts and reserved identifiers violate the deployment
+    // invariants.
+    instance
+        .db
+        .execute("UPDATE users SET is_demo = true WHERE email = 'new.requester@reference.test'")
+        .await;
+    refused(
+        &instance.run(&["reference:check"]).await,
+        "contains demo accounts",
+    );
+    web_refuses(&instance, "contains demo accounts").await;
+    instance
+        .db
+        .execute(
+            "UPDATE users SET is_demo = false, email = 'requester@example.test'
+             WHERE email = 'new.requester@reference.test'",
+        )
+        .await;
+    refused(
+        &instance.run(&["reference:check"]).await,
+        "reserved demo identifiers",
+    );
+    let output = instance.run(&["queue:work", "--stop-when-empty"]).await;
+    refused(&output, "reserved demo identifiers");
+    let output = instance.run(&["schedule:work"]).await;
+    refused(&output, "reserved demo identifiers");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_configuration_stops_every_role_with_a_safe_diagnostic() {
+    let base = Instance::deployment("192.0.2.10").await;
+    base.run_ok(&["reference:check"]).await;
+    let demo_capture = base.capture.path.display().to_string();
+
+    let cases: Vec<(Changes, &str)> = vec![
+        (vec![("APP_MODE", Some("staging"))], "APP_MODE"),
+        (
+            vec![("APP_URL", Some("http://reference.example.test"))],
+            "APP_URL",
+        ),
+        (
+            vec![("SESSION_SECURE_COOKIE", Some("false"))],
+            "SESSION_SECURE_COOKIE",
+        ),
+        (vec![("MAIL_MAILER", Some("capture"))], "MAIL_MAILER"),
+        (vec![("QUEUE_CONNECTION", Some("sync"))], "QUEUE_CONNECTION"),
+        (vec![("CACHE_STORE", Some("memory"))], "CACHE_STORE"),
+        (vec![("SESSION_DRIVER", Some("cookie"))], "SESSION_DRIVER"),
+        (
+            vec![("REFERENCE_PRIVATE_STORAGE_ROOT", None)],
+            "REFERENCE_PRIVATE_STORAGE_ROOT",
+        ),
+        (
+            vec![("REFERENCE_PRIVATE_STORAGE_ROOT", Some("relative/path"))],
+            "REFERENCE_PRIVATE_STORAGE_ROOT",
+        ),
+        (
+            vec![("REFERENCE_MAIL_CAPTURE_ROOT", Some(demo_capture.as_str()))],
+            "REFERENCE_MAIL_CAPTURE_ROOT",
+        ),
+        (vec![("REFERENCE_SMTP_HOST", None)], "REFERENCE_SMTP_HOST"),
+        (
+            vec![("REFERENCE_SMTP_PORT", Some("smtp"))],
+            "REFERENCE_SMTP_PORT",
+        ),
+        (
+            vec![("REFERENCE_SMTP_TLS", Some("none"))],
+            "REFERENCE_SMTP_TLS",
+        ),
+        (
+            vec![("REFERENCE_SMTP_USERNAME", Some("only-user"))],
+            "REFERENCE_SMTP_USERNAME",
+        ),
+        (
+            vec![("REFERENCE_REMINDER_AFTER_SECONDS", Some("0"))],
+            "REFERENCE_REMINDER_AFTER_SECONDS",
+        ),
+        (
+            vec![("REFERENCE_TRUSTED_PROXIES", None)],
+            "REFERENCE_TRUSTED_PROXIES",
+        ),
+    ];
+    for (changes, expected) in cases {
+        let mut instance = Instance::configure(Mode::Deployment, &[]).await;
+        instance.env = base.env.clone();
+        for (key, value) in &changes {
+            match value {
+                Some(value) => instance.set(key, value),
+                None => instance.unset(key),
+            }
+        }
+        refused(&instance.run(&["reference:check"]).await, expected);
+        web_refuses(&instance, expected).await;
+        let output = instance.run(&["queue:work", "--stop-when-empty"]).await;
+        refused(&output, expected);
+    }
+
+    // An unreachable database fails readiness without printing the URL.
+    let mut unreachable = Instance::configure(Mode::Deployment, &[]).await;
+    unreachable.env = base.env.clone();
+    unreachable.set(
+        "DATABASE_URL",
+        "postgres://reference:devpass@127.0.0.1:1/reference",
+    );
+    refused(&unreachable.run(&["reference:check"]).await, "database");
+
+    // Unusable private storage fails readiness.
+    let mut broken = Instance::configure(Mode::Deployment, &[]).await;
+    broken.env = base.env.clone();
+    let file = broken.storage.path.join("file");
+    std::fs::write(&file, b"x").unwrap();
+    broken.set("REFERENCE_PRIVATE_STORAGE_ROOT", file.to_str().unwrap());
+    refused(&broken.run(&["reference:check"]).await, "storage");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_requests_and_attachments_survive_a_restart() {
+    let instance = Instance::deployment("192.0.2.10").await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    let id = create_request(&mut requester, "Durable", "Survives a restart").await;
+    let response = requester
+        .visit(
+            "POST",
+            &format!("/requests/{id}/attachments"),
+            Body::Multipart(vec![
+                Part::text("revision", "1"),
+                Part::file("file", "durable.pdf", "application/pdf", &pdf()),
+            ]),
+        )
+        .await;
+    response.assert_status(303);
+    let before = detail(&mut requester, id).await;
+    web.stop().await;
+
+    // A new web process on the same database and storage keeps the session
+    // and every record.
+    let web = instance.web().await;
+    let after = detail(&mut requester, id).await;
+    assert_eq!(after["props"]["request"], before["props"]["request"]);
+    assert_eq!(after["props"]["auth"]["user"]["email"], json!(REQUESTER));
+    let url = after["props"]["request"]["attachments"][0]["downloadUrl"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let download = requester.get(&url).await;
+    download.assert_status(200);
+    assert_eq!(download.body, pdf());
+    let rerun = instance.run_ok(&["migrate", "--force"]).await;
+    assert!(rerun.contains("No pending migrations"), "{rerun}");
+    web.stop().await;
+}

@@ -1,0 +1,120 @@
+# compose.demo.yaml: Docker Compose configuration for the local demonstration.
+#
+# Description:
+# Runs the local demonstration as the separate Compose project
+# reference-demo: PostgreSQL without a published port, and the web, queue
+# worker, and scheduler roles of one locally built image. Only the web port
+# is published, on the loopback address 127.0.0.1:8000. The database, private
+# files, captured mail, and locally generated secrets live in dedicated demo
+# volumes. scripts/demo.sh starts, inspects, stops, and resets this project.
+#
+# Author: id774 (More info: https://id774.net)
+# Source Code: https://github.com/id774/laravel-rust-spa-reference
+# License: The GPL version 3, or LGPL version 3 (Dual License).
+# Contact: idnanashi@gmail.com
+
+name: reference-demo
+
+x-application: &application
+  image: laravel-rust-spa-reference:local
+  build:
+    context: .
+  init: true
+  depends_on:
+    postgres:
+      condition: service_healthy
+  environment:
+    APP_NAME: Request Approval Reference
+    APP_MODE: demo
+    APP_ENV: production
+    APP_DEBUG: 'false'
+    APP_URL: http://127.0.0.1:8000
+    APP_KEY_FILE: /var/lib/reference/secrets/app_key
+    DB_CONNECTION: postgres
+    DATABASE_URL_FILE: /var/lib/reference/secrets/database_url
+    SESSION_DRIVER: database
+    SESSION_LIFETIME: '120'
+    SESSION_ENCRYPT: 'true'
+    SESSION_SECURE_COOKIE: 'false'
+    SESSION_SAME_SITE: lax
+    CACHE_STORE: database
+    QUEUE_CONNECTION: database
+    MAIL_MAILER: capture
+    MAIL_FROM_ADDRESS: reference@example.test
+    MAIL_FROM_NAME: Reference Application
+    REFERENCE_PRIVATE_STORAGE_ROOT: /var/lib/reference/private
+    REFERENCE_MAIL_CAPTURE_ROOT: /var/lib/reference/capture
+    LOG_LEVEL: info
+  volumes:
+    - demo-files:/var/lib/reference/private
+    - demo-capture:/var/lib/reference/capture
+    - demo-secrets:/var/lib/reference/secrets:ro
+
+services:
+  secrets:
+    image: laravel-rust-spa-reference:local
+    build:
+      context: .
+    profiles: [setup]
+    entrypoint: ['/bin/sh', '-c']
+    command:
+      - |
+        set -eu
+        umask 077
+        cd /var/lib/reference/secrets
+        if [ ! -s app_key ]; then
+          printf 'base64:%s' "$$(head -c 32 /dev/urandom | base64)" > app_key.new
+          mv app_key.new app_key
+        fi
+        if [ ! -s database_password ]; then
+          head -c 32 /dev/urandom | base64 | tr -d '+/=\n' > database_password.new
+          chmod 0644 database_password.new
+          mv database_password.new database_password
+        fi
+        printf 'postgres://reference:%s@postgres:5432/reference' "$$(cat database_password)" > database_url.new
+        mv database_url.new database_url
+    volumes:
+      - demo-secrets:/var/lib/reference/secrets
+
+  postgres:
+    image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    environment:
+      POSTGRES_USER: reference
+      POSTGRES_DB: reference
+      POSTGRES_PASSWORD_FILE: /run/reference-secrets/database_password
+    volumes:
+      - demo-database:/var/lib/postgresql/data
+      - demo-secrets:/run/reference-secrets:ro
+    healthcheck:
+      test: ['CMD', 'pg_isready', '--username', 'reference', '--dbname', 'reference']
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  tool:
+    <<: *application
+    profiles: [tools]
+
+  web:
+    <<: *application
+    ports:
+      - '127.0.0.1:8000:8000'
+    restart: unless-stopped
+
+  worker:
+    <<: *application
+    command: ['queue:work']
+    stop_grace_period: 150s
+    restart: unless-stopped
+
+  scheduler:
+    <<: *application
+    command: ['schedule:work']
+    restart: unless-stopped
+
+volumes:
+  demo-database:
+  demo-files:
+  demo-capture:
+  demo-secrets:

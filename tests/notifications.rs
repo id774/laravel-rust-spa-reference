@@ -1,0 +1,882 @@
+// tests/notifications.rs: Durable notification delivery and scheduler tests.
+//
+// Description:
+// Exercises the notification outbox with real PostgreSQL, the framework
+// database queue and worker, the demo capture transport, and a controlled
+// local SMTP endpoint with STARTTLS and implicit TLS: mail content,
+// certificate verification, accepted, transient, and permanent outcomes,
+// bounded retries and the transport timeout, explicit operator retry,
+// expired and duplicate claims, uncertain completion, reminder creation and
+// cancellation, the scheduler, and unchanged business state.
+//
+// Test:
+// TEST_DATABASE_URL=postgres://... cargo test --locked --test notifications
+//
+// Requirements:
+// A PostgreSQL 17 server that the test account may create databases on.
+//
+// Author: id774 (More info: https://id774.net)
+// Source Code: https://github.com/id774/laravel-rust-spa-reference
+// License: The GPL version 3, or LGPL version 3 (Dual License).
+// Contact: idnanashi@gmail.com
+//
+// Version History:
+// v1.0 2026-12-09
+//      Initial release.
+
+mod support;
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use support::smtp::{Behavior, SmtpServer, Tls};
+use support::{
+    HttpClient, Instance, Mode, Process, create_request, eventually, mutate, provision, signed_in,
+};
+
+const REQUESTER: &str = "requester@reference.test";
+const APPROVER: &str = "approver@reference.test";
+const SECOND_APPROVER: &str = "second.approver@reference.test";
+const DEMO_REQUESTER: &str = "requester@example.test";
+const DEMO_APPROVER: &str = "approver@example.test";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Intent {
+    id: i64,
+    request_id: i64,
+    kind: String,
+    recipient: String,
+    status: String,
+    attempts: i32,
+    error: Option<String>,
+}
+
+async fn intents(instance: &Instance) -> Vec<Intent> {
+    instance
+        .db
+        .rows(
+            "SELECT id, request_id, kind, recipient_email, status, attempt_count, last_error_code
+             FROM notification_intents ORDER BY id",
+        )
+        .await
+        .iter()
+        .map(|row| Intent {
+            id: row.get(0),
+            request_id: row.get(1),
+            kind: row.get(2),
+            recipient: row.get(3),
+            status: row.get(4),
+            attempts: row.get(5),
+            error: row.get(6),
+        })
+        .collect()
+}
+
+async fn intent(instance: &Instance, id: i64) -> Intent {
+    intents(instance)
+        .await
+        .into_iter()
+        .find(|intent| intent.id == id)
+        .unwrap()
+}
+
+/// Minutes from the last update to the next attempt of a pending intent.
+async fn retry_minutes(instance: &Instance, id: i64) -> i64 {
+    instance
+        .db
+        .id(&format!(
+            "SELECT round(extract(epoch FROM next_attempt_at - updated_at) / 60)::bigint
+             FROM notification_intents WHERE id = {id} AND next_attempt_at = dispatch_after"
+        ))
+        .await
+}
+
+/// Make every pending intent due now, as if its retry time had arrived.
+async fn make_due(instance: &Instance) {
+    instance
+        .db
+        .execute(
+            "UPDATE notification_intents
+             SET next_attempt_at = now() - interval '1 second', dispatch_after = now() - interval '1 second'
+             WHERE status = 'PENDING'",
+        )
+        .await;
+}
+
+/// Run the recovery command, then let a worker process the queued jobs.
+async fn deliver(instance: &Instance) -> String {
+    let output = instance.run_ok(&["reference:recover-notifications"]).await;
+    instance.work_queue().await;
+    output
+}
+
+/// The business state that notification processing must not change.
+async fn business_state(instance: &Instance) -> (String, i64) {
+    let requests = instance
+        .db
+        .text("SELECT coalesce(string_agg(id || ':' || status || ':' || revision, ',' ORDER BY id), '') FROM requests")
+        .await
+        .unwrap();
+    let audits = instance
+        .db
+        .count("SELECT count(*) FROM audit_records")
+        .await;
+    (requests, audits)
+}
+
+/// Move a request's recorded times into the past, keeping their order.
+async fn age(instance: &Instance, ids: &str, interval: &str) {
+    instance
+        .db
+        .execute(&format!(
+            "UPDATE requests SET created_at = created_at - interval '{interval}',
+                 updated_at = updated_at - interval '{interval}',
+                 submitted_at = submitted_at - interval '{interval}',
+                 decided_at = decided_at - interval '{interval}'
+             WHERE id IN ({ids})"
+        ))
+        .await;
+}
+
+async fn submit(client: &mut HttpClient, id: i64, revision: &str) {
+    mutate(
+        client,
+        "POST",
+        &format!("/requests/{id}/submit"),
+        json!({ "revision": revision }),
+    )
+    .await
+    .assert_status(303);
+}
+
+async fn submitted(client: &mut HttpClient, title: &str) -> i64 {
+    let id = create_request(client, title, "Notification test").await;
+    submit(client, id, "1").await;
+    id
+}
+
+async fn smtp_instance(server: &SmtpServer, tls: &str, ca_file: &std::path::Path) -> Instance {
+    let port = server.port.to_string();
+    let instance = Instance::configure(
+        Mode::Deployment,
+        &[
+            ("REFERENCE_TRUSTED_PROXIES", "192.0.2.10"),
+            ("REFERENCE_SMTP_HOST", "localhost"),
+            ("REFERENCE_SMTP_PORT", &port),
+            ("REFERENCE_SMTP_TLS", tls),
+            ("SSL_CERT_FILE", ca_file.to_str().unwrap()),
+        ],
+    )
+    .await;
+    instance.migrate().await;
+    instance.provision_deployment_accounts().await;
+    instance
+}
+
+fn captured(instance: &Instance, intent_id: i64) -> Option<Value> {
+    let path = instance
+        .capture
+        .path
+        .join(format!("intent-{intent_id}.json"));
+    std::fs::read(path)
+        .ok()
+        .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn demo_notifications_are_captured_through_the_database_queue() {
+    let instance = Instance::demo().await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, DEMO_REQUESTER).await;
+    let mut approver = signed_in(&instance, &web, DEMO_APPROVER).await;
+
+    // The business transaction commits without any delivery.
+    let id = submitted(&mut requester, "<b>Fish & Chips</b>").await;
+    let created = intents(&instance).await;
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].kind, "SUBMITTED");
+    assert_eq!(created[0].recipient, DEMO_APPROVER);
+    assert_eq!(created[0].status, "PENDING");
+    assert_eq!(created[0].attempts, 0);
+    assert!(captured(&instance, created[0].id).is_none());
+    let before = business_state(&instance).await;
+
+    // The recovery command reserves the notification intent and dispatches a
+    // job. The worker sends the notification.
+    let output = deliver(&instance).await;
+    assert!(output.contains("1 reserved, 1 dispatched"), "{output}");
+    let sent = intent(&instance, created[0].id).await;
+    assert_eq!(sent.status, "SENT");
+    assert_eq!(sent.attempts, 1);
+    assert_eq!(sent.error, None);
+    let message = captured(&instance, sent.id).unwrap();
+    assert_eq!(message["subject"], format!("Request #{id} submitted"));
+    assert_eq!(message["to"], json!([DEMO_APPROVER]));
+    assert_eq!(
+        message["messageId"],
+        format!("<intent-{}@example.test>", sent.id)
+    );
+    let url = format!("http://127.0.0.1:{}/requests/{id}", instance.port);
+    let text = message["text"].as_str().unwrap();
+    assert!(text.contains("<b>Fish & Chips</b>"), "{text}");
+    assert!(text.contains(&url) && text.contains("SUBMITTED"), "{text}");
+    let html = message["html"].as_str().unwrap();
+    assert!(
+        html.contains("&lt;b&gt;Fish &amp; Chips&lt;&#x2f;b&gt;")
+            || html.contains("&lt;b&gt;Fish &amp; Chips&lt;/b&gt;"),
+        "{html}"
+    );
+    assert!(!html.contains("<b>Fish"), "{html}");
+    assert!(html.contains(&url));
+    assert_eq!(business_state(&instance).await, before);
+
+    // Nothing is due anymore, and a repeated run sends nothing.
+    let output = deliver(&instance).await;
+    assert!(output.contains("0 reserved, 0 dispatched"), "{output}");
+
+    // A rejection notifies the owner with the stored reason.
+    mutate(
+        &mut approver,
+        "POST",
+        &format!("/requests/{id}/reject"),
+        json!({ "revision": "2", "reason": "Too <expensive>" }),
+    )
+    .await
+    .assert_status(303);
+    deliver(&instance).await;
+    let rejected = intents(&instance).await.pop().unwrap();
+    assert_eq!(
+        (rejected.kind.as_str(), rejected.status.as_str()),
+        ("REJECTED", "SENT")
+    );
+    assert_eq!(rejected.recipient, DEMO_REQUESTER);
+    let message = captured(&instance, rejected.id).unwrap();
+    assert_eq!(message["subject"], format!("Request #{id} rejected"));
+    assert!(
+        message["text"]
+            .as_str()
+            .unwrap()
+            .contains("Too <expensive>")
+    );
+    assert!(
+        message["html"]
+            .as_str()
+            .unwrap()
+            .contains("Too &lt;expensive&gt;")
+    );
+
+    // The demo delivery command lists and shows the captured messages.
+    let listed = instance.run_ok(&["reference:demo-deliveries"]).await;
+    assert!(
+        listed.contains(&format!("Request #{id} submitted")),
+        "{listed}"
+    );
+    assert!(
+        listed.contains(&format!("Request #{id} rejected")),
+        "{listed}"
+    );
+    let shown = instance
+        .run_ok(&[
+            "reference:demo-deliveries",
+            "--intent",
+            &rejected.id.to_string(),
+        ])
+        .await;
+    assert!(shown.contains("Too <expensive>"), "{shown}");
+    let missing = instance
+        .run(&["reference:demo-deliveries", "--intent", "999999"])
+        .await;
+    assert_eq!(missing.status.code(), Some(1));
+
+    // A duplicate job takes no action when the same notification intent is
+    // already marked as sent.
+    let id = submitted(&mut requester, "Duplicate").await;
+    instance.run_ok(&["reference:recover-notifications"]).await;
+    instance
+        .db
+        .execute(
+            "INSERT INTO jobs (queue, payload, attempts, available_at, created_at)
+             SELECT queue, payload, 0, available_at, created_at FROM jobs",
+        )
+        .await;
+    assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 2);
+    instance.work_queue().await;
+    let duplicate = intents(&instance).await.pop().unwrap();
+    assert_eq!(
+        (duplicate.request_id, duplicate.status.as_str()),
+        (id, "SENT")
+    );
+    assert_eq!(duplicate.attempts, 1, "only one job claimed the intent");
+    assert_eq!(instance.db.count("SELECT count(*) FROM jobs").await, 0);
+    let files = std::fs::read_dir(&instance.capture.path).unwrap().count();
+    assert_eq!(files, 3, "one record per intent and no temporary files");
+
+    // A capture write failure is recoverable and keeps the intent pending.
+    let id = submitted(&mut requester, "Capture failure").await;
+    // Storage is initially available when the worker starts but becomes
+    // unavailable afterward.
+    let worker = instance.spawn(&["queue:work", "--sleep", "1"]);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let capture = instance.capture.path.clone();
+    let moved = capture.with_extension("moved");
+    std::fs::rename(&capture, &moved).unwrap();
+    std::fs::write(&capture, b"not a directory").unwrap();
+    instance.run_ok(&["reference:recover-notifications"]).await;
+    let attempted = eventually(Duration::from_secs(30), || async {
+        instance.db.count("SELECT count(*) FROM jobs").await == 0
+            && intents(&instance).await.pop().unwrap().attempts == 1
+            && intents(&instance).await.pop().unwrap().status == "PENDING"
+    })
+    .await;
+    assert!(attempted);
+    Process {
+        child: worker,
+        address: web.address,
+    }
+    .stop()
+    .await;
+    let failed = intents(&instance).await.pop().unwrap();
+    assert_eq!(failed.request_id, id);
+    assert_eq!(failed.status, "PENDING");
+    assert_eq!(failed.attempts, 1);
+    assert_eq!(failed.error.as_deref(), Some("TRANSPORT_UNAVAILABLE"));
+    assert_eq!(retry_minutes(&instance, failed.id).await, 5);
+    std::fs::remove_file(&capture).unwrap();
+    std::fs::rename(&moved, &capture).unwrap();
+    make_due(&instance).await;
+    deliver(&instance).await;
+    assert_eq!(intent(&instance, failed.id).await.status, "SENT");
+    web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smtp_delivery_requires_verified_starttls_and_implicit_tls() {
+    for (tls, mode) in [(Tls::StartTls, "starttls"), (Tls::Implicit, "implicit")] {
+        let server = SmtpServer::start(tls).await;
+
+        // No message is delivered to an SMTP endpoint whose TLS certificate
+        // cannot be verified.
+        let untrusted = smtp_instance(&server, mode, &server.untrusted_ca_file).await;
+        let web = untrusted.web().await;
+        let mut requester = signed_in(&untrusted, &web, REQUESTER).await;
+        submitted(&mut requester, "Untrusted").await;
+        deliver(&untrusted).await;
+        let failed = intents(&untrusted).await.pop().unwrap();
+        assert_eq!(failed.status, "PENDING", "{mode}");
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("TRANSPORT_UNAVAILABLE"),
+            "{mode}"
+        );
+        assert!(server.received().is_empty(), "{mode}");
+        web.stop().await;
+
+        // A verified endpoint accepts the message over TLS, with credentials.
+        let mut instance = smtp_instance(&server, mode, &server.ca_file).await;
+        instance.set("REFERENCE_SMTP_USERNAME", "reference");
+        instance.set("REFERENCE_SMTP_PASSWORD", "local test secret");
+        let web = instance.web().await;
+        let mut requester = signed_in(&instance, &web, REQUESTER).await;
+        let mut approver = signed_in(&instance, &web, APPROVER).await;
+        let id = submitted(&mut requester, "Laptop").await;
+        let before = business_state(&instance).await;
+        deliver(&instance).await;
+        let sent = intents(&instance).await.pop().unwrap();
+        assert_eq!(sent.status, "SENT", "{mode}");
+        let received = server.received();
+        assert_eq!(received.len(), 1, "{mode}");
+        assert_eq!(received[0].to, vec![format!("<{APPROVER}>")], "{mode}");
+        assert!(
+            received[0].from.contains("reference@example.test"),
+            "{mode}"
+        );
+        assert!(received[0].authenticated, "{mode}");
+        let data = &received[0].data;
+        assert!(
+            data.contains(&format!("Subject: Request #{id} submitted")),
+            "{data}"
+        );
+        assert!(
+            data.contains(&format!("Message-ID: <intent-{}@example.test>", sent.id)),
+            "{data}"
+        );
+        assert!(
+            data.contains("https://reference.example.test/requests/"),
+            "{data}"
+        );
+        assert!(
+            data.contains("text/plain") && data.contains("text/html"),
+            "{data}"
+        );
+        assert_eq!(business_state(&instance).await, before);
+
+        // A decision notifies only the owner.
+        mutate(
+            &mut approver,
+            "POST",
+            &format!("/requests/{id}/approve"),
+            json!({ "revision": "2" }),
+        )
+        .await
+        .assert_status(303);
+        deliver(&instance).await;
+        let approved = intents(&instance).await.pop().unwrap();
+        assert_eq!(
+            (approved.kind.as_str(), approved.status.as_str()),
+            ("APPROVED", "SENT")
+        );
+        let received = server.received();
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[1].to, vec![format!("<{REQUESTER}>")]);
+        assert!(
+            received[1]
+                .data
+                .contains(&format!("Subject: Request #{id} approved"))
+        );
+        web.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smtp_failures_follow_the_bounded_retry_policy() {
+    let server = SmtpServer::start(Tls::StartTls).await;
+    let instance = smtp_instance(&server, "starttls", &server.ca_file).await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+
+    // After temporary rejections, delivery is retried after 5 and 15 minutes.
+    // The intent is marked as failed if all attempts are unsuccessful.
+    server.set_behavior(Behavior::Transient);
+    submitted(&mut requester, "Transient").await;
+    let id = intents(&instance).await[0].id;
+    let before = business_state(&instance).await;
+    deliver(&instance).await;
+    let first = intent(&instance, id).await;
+    assert_eq!((first.status.as_str(), first.attempts), ("PENDING", 1));
+    assert_eq!(first.error.as_deref(), Some("SMTP_TEMPORARY"));
+    assert_eq!(retry_minutes(&instance, id).await, 5);
+
+    // Not yet due: nothing happens.
+    let output = deliver(&instance).await;
+    assert!(output.contains("0 reserved"), "{output}");
+    assert_eq!(intent(&instance, id).await.attempts, 1);
+
+    make_due(&instance).await;
+    deliver(&instance).await;
+    let second = intent(&instance, id).await;
+    assert_eq!((second.status.as_str(), second.attempts), ("PENDING", 2));
+    assert_eq!(retry_minutes(&instance, id).await, 15);
+
+    make_due(&instance).await;
+    deliver(&instance).await;
+    let third = intent(&instance, id).await;
+    assert_eq!((third.status.as_str(), third.attempts), ("FAILED", 3));
+    assert_eq!(third.error.as_deref(), Some("SMTP_TEMPORARY"));
+
+    // No automatic replay of a failed intent.
+    make_due(&instance).await;
+    let output = deliver(&instance).await;
+    assert!(output.contains("0 reserved"), "{output}");
+    assert!(server.received().is_empty());
+
+    // The status command reports the notification state without disclosing
+    // sensitive information.
+    let status = instance
+        .run_ok(&["reference:notification-status", "--status", "FAILED"])
+        .await;
+    assert!(
+        status.contains("SMTP_TEMPORARY") && status.contains("FAILED"),
+        "{status}"
+    );
+    assert!(
+        !status.contains("Transient"),
+        "no payload in the status output"
+    );
+    let invalid = instance
+        .run(&["reference:notification-status", "--status", "LOST"])
+        .await;
+    assert_eq!(invalid.status.code(), Some(2));
+
+    // An explicit retry starts a new delivery cycle. Only a failed notification
+    // intent is eligible.
+    server.set_behavior(Behavior::Accept);
+    instance
+        .run_ok(&["reference:retry-notification", &id.to_string()])
+        .await;
+    let requeued = intent(&instance, id).await;
+    assert_eq!(
+        (requeued.status.as_str(), requeued.attempts),
+        ("PENDING", 0)
+    );
+    assert_eq!(requeued.error, None);
+    deliver(&instance).await;
+    assert_eq!(intent(&instance, id).await.status, "SENT");
+    assert_eq!(server.received().len(), 1);
+    for target in [id.to_string(), "999999".to_owned()] {
+        let refused = instance
+            .run(&["reference:retry-notification", &target])
+            .await;
+        assert_eq!(refused.status.code(), Some(2), "{target}");
+    }
+
+    // A permanent rejection causes immediate delivery failure.
+    server.set_behavior(Behavior::Permanent);
+    submitted(&mut requester, "Permanent").await;
+    let permanent = intents(&instance).await.pop().unwrap();
+    deliver(&instance).await;
+    let permanent = intent(&instance, permanent.id).await;
+    assert_eq!(
+        (permanent.status.as_str(), permanent.attempts),
+        ("FAILED", 1)
+    );
+    assert_eq!(permanent.error.as_deref(), Some("SMTP_PERMANENT"));
+
+    // The request and its audit history are unchanged by any of this.
+    let (requests, audits) = business_state(&instance).await;
+    assert!(requests.starts_with(&before.0));
+    assert_eq!(
+        audits,
+        before.1 + 2,
+        "only the second request's creation and submission"
+    );
+    web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unresponsive_smtp_server_is_bounded_by_the_transport_timeout() {
+    let server = SmtpServer::start(Tls::StartTls).await;
+    server.set_behavior(Behavior::Silent);
+    let instance = smtp_instance(&server, "starttls", &server.ca_file).await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    submitted(&mut requester, "Silent").await;
+
+    let started = std::time::Instant::now();
+    deliver(&instance).await;
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(29), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(60), "{elapsed:?}");
+    let timed_out = intents(&instance).await.pop().unwrap();
+    assert_eq!(
+        (timed_out.status.as_str(), timed_out.attempts),
+        ("PENDING", 1)
+    );
+    assert_eq!(timed_out.error.as_deref(), Some("TRANSPORT_UNAVAILABLE"));
+    assert_eq!(retry_minutes(&instance, timed_out.id).await, 5);
+    web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claims_are_exclusive_and_interrupted_attempts_are_recovered() {
+    let server = SmtpServer::start(Tls::StartTls).await;
+    let instance = smtp_instance(&server, "starttls", &server.ca_file).await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    for title in ["Expired", "Exhausted", "Live", "Uncertain"] {
+        submitted(&mut requester, title).await;
+    }
+    let ids: Vec<i64> = intents(&instance)
+        .await
+        .iter()
+        .map(|intent| intent.id)
+        .collect();
+    let (expired, exhausted, live, uncertain) = (ids[0], ids[1], ids[2], ids[3]);
+
+    // Expired claims represent interrupted delivery attempts. Active claims
+    // remain unchanged.
+    instance
+        .db
+        .execute(&format!(
+            "UPDATE notification_intents
+             SET status = 'PROCESSING', claim_token = gen_random_uuid(), next_attempt_at = NULL,
+                 dispatch_after = NULL, attempt_count = CASE id WHEN {exhausted} THEN 3 ELSE 1 END,
+                 claim_expires_at = CASE id WHEN {live} THEN now() + interval '2 minutes'
+                                    ELSE now() - interval '1 second' END
+             WHERE id IN ({expired}, {exhausted}, {live})"
+        ))
+        .await;
+    let output = instance.run_ok(&["reference:recover-notifications"]).await;
+    assert!(
+        output.contains("2 expired claims recovered (1 retried, 1 failed)"),
+        "{output}"
+    );
+    let recovered = intent(&instance, expired).await;
+    assert_eq!(
+        (recovered.status.as_str(), recovered.error.as_deref()),
+        ("PENDING", Some("INTERRUPTED"))
+    );
+    assert_eq!(retry_minutes(&instance, expired).await, 5);
+    let failed = intent(&instance, exhausted).await;
+    assert_eq!(
+        (failed.status.as_str(), failed.error.as_deref()),
+        ("FAILED", Some("INTERRUPTED"))
+    );
+    let still = intent(&instance, live).await;
+    assert_eq!((still.status.as_str(), still.attempts), ("PROCESSING", 1));
+
+    // The notification intent with an uncertain delivery outcome was reserved,
+    // and its job was dispatched. A duplicate job does not send another message
+    // if the intent is already claimed or marked as sent.
+    instance
+        .db
+        .execute(
+            "INSERT INTO jobs (queue, payload, attempts, available_at, created_at)
+             SELECT queue, payload, 0, available_at, created_at FROM jobs",
+        )
+        .await;
+    instance.work_queue().await;
+    assert_eq!(intent(&instance, uncertain).await.status, "SENT");
+    assert_eq!(server.received().len(), 1);
+
+    // If recording the delivery result fails after the server accepts the
+    // message, the claim remains until it expires. Recovery then retries
+    // delivery, so the message may be sent twice.
+    submitted(&mut requester, "Lost result").await;
+    let lost = intents(&instance).await.pop().unwrap().id;
+    instance
+        .db
+        .execute(
+            "CREATE FUNCTION refuse_sent() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN IF NEW.status = 'SENT' THEN RAISE EXCEPTION 'injected failure'; END IF; RETURN NEW; END $$;
+             CREATE TRIGGER refuse_sent BEFORE UPDATE ON notification_intents
+             FOR EACH ROW EXECUTE FUNCTION refuse_sent();",
+        )
+        .await;
+    deliver(&instance).await;
+    let processing = intent(&instance, lost).await;
+    assert_eq!(
+        (processing.status.as_str(), processing.attempts),
+        ("PROCESSING", 1)
+    );
+    assert_eq!(server.received().len(), 2);
+    instance
+        .db
+        .execute("DROP TRIGGER refuse_sent ON notification_intents; DROP FUNCTION refuse_sent();")
+        .await;
+    instance
+        .db
+        .execute(&format!(
+            "UPDATE notification_intents SET claim_expires_at = now() - interval '1 second' WHERE id = {lost}"
+        ))
+        .await;
+    instance.run_ok(&["reference:recover-notifications"]).await;
+    assert_eq!(
+        intent(&instance, lost).await.error.as_deref(),
+        Some("INTERRUPTED")
+    );
+    make_due(&instance).await;
+    deliver(&instance).await;
+    let resent = intent(&instance, lost).await;
+    assert_eq!((resent.status.as_str(), resent.attempts), ("SENT", 2));
+    let copies = server
+        .received()
+        .iter()
+        .filter(|message| {
+            message
+                .data
+                .contains(&format!("Message-ID: <intent-{lost}@example.test>"))
+        })
+        .count();
+    assert_eq!(
+        copies, 2,
+        "a duplicate delivery is the documented limitation"
+    );
+    assert_eq!(intent(&instance, expired).await.status, "SENT");
+    web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reminders_are_created_once_and_cancelled_by_decisions() {
+    let server = SmtpServer::start(Tls::StartTls).await;
+    let instance = smtp_instance(&server, "starttls", &server.ca_file).await;
+    provision(&instance, SECOND_APPROVER, "Sam Second", "APPROVER").await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    let mut approver = signed_in(&instance, &web, APPROVER).await;
+
+    let due = submitted(&mut requester, "Due").await;
+    let recent = submitted(&mut requester, "Recent").await;
+    let decided = submitted(&mut requester, "Decided").await;
+    let draft = create_request(&mut requester, "Draft", "Never submitted").await;
+    mutate(
+        &mut approver,
+        "POST",
+        &format!("/requests/{decided}/approve"),
+        json!({ "revision": "2" }),
+    )
+    .await
+    .assert_status(303);
+    age(&instance, &format!("{due}, {decided}"), "2 days").await;
+    let before = business_state(&instance).await;
+
+    // Overlapping scans create one reminder per approver for the due request.
+    let (first, second) = tokio::join!(
+        instance.run(&["reference:reminders"]),
+        instance.run(&["reference:reminders"]),
+    );
+    assert!(first.status.success() && second.status.success());
+    instance.run_ok(&["reference:reminders"]).await;
+    let reminders: Vec<Intent> = intents(&instance)
+        .await
+        .into_iter()
+        .filter(|intent| intent.kind == "REMINDER")
+        .collect();
+    assert_eq!(reminders.len(), 2);
+    assert!(
+        reminders
+            .iter()
+            .all(|intent| intent.request_id == due && intent.status == "PENDING")
+    );
+    let mut recipients: Vec<&str> = reminders
+        .iter()
+        .map(|intent| intent.recipient.as_str())
+        .collect();
+    recipients.sort_unstable();
+    assert_eq!(recipients, vec![APPROVER, SECOND_APPROVER]);
+    assert_eq!(
+        business_state(&instance).await,
+        before,
+        "reminders change no business state"
+    );
+    let _ = (recent, draft);
+
+    // Reminders are delivered with their own subject.
+    deliver(&instance).await;
+    let sent: Vec<String> = server
+        .received()
+        .iter()
+        .filter(|message| message.data.contains("awaiting decision"))
+        .map(|message| message.to.join(","))
+        .collect();
+    assert_eq!(sent.len(), 2, "one reminder per approver");
+    assert!(server.received().iter().any(|message| {
+        message
+            .data
+            .contains(&format!("Subject: Request #{due} awaiting decision"))
+    }));
+
+    // A decision cancels pending reminders in its transaction, and a later
+    // scan creates none.
+    let pending = submitted(&mut requester, "Pending reminder").await;
+    age(&instance, &pending.to_string(), "2 days").await;
+    instance.run_ok(&["reference:reminders"]).await;
+    // Hold one reminder as an interrupted in-flight claim.
+    let pending_reminders: Vec<i64> = intents(&instance)
+        .await
+        .iter()
+        .filter(|intent| intent.request_id == pending && intent.kind == "REMINDER")
+        .map(|intent| intent.id)
+        .collect();
+    assert_eq!(pending_reminders.len(), 2);
+    let in_flight = pending_reminders[0];
+    instance
+        .db
+        .execute(&format!(
+            "UPDATE notification_intents
+             SET status = 'PROCESSING', claim_token = gen_random_uuid(), attempt_count = 1,
+                 next_attempt_at = NULL, dispatch_after = NULL,
+                 claim_expires_at = now() - interval '1 second'
+             WHERE id = {in_flight}"
+        ))
+        .await;
+    mutate(
+        &mut approver,
+        "POST",
+        &format!("/requests/{pending}/reject"),
+        json!({ "revision": "2", "reason": "No" }),
+    )
+    .await
+    .assert_status(303);
+    assert_eq!(
+        intent(&instance, pending_reminders[1]).await.status,
+        "CANCELLED"
+    );
+    assert_eq!(intent(&instance, in_flight).await.status, "PROCESSING");
+    instance.run_ok(&["reference:reminders"]).await;
+    assert_eq!(
+        instance
+            .db
+            .count(&format!(
+                "SELECT count(*) FROM notification_intents WHERE request_id = {pending} AND kind = 'REMINDER'"
+            ))
+            .await,
+        2
+    );
+
+    // The recovered claim is rechecked and cancelled before another send.
+    let delivered = server.received().len();
+    instance.run_ok(&["reference:recover-notifications"]).await;
+    make_due(&instance).await;
+    deliver(&instance).await;
+    assert_eq!(intent(&instance, in_flight).await.status, "CANCELLED");
+    let reminders_sent = server
+        .received()
+        .iter()
+        .skip(delivered)
+        .filter(|message| message.data.contains("awaiting decision"))
+        .count();
+    assert_eq!(reminders_sent, 0);
+
+    // An explicit retry cancels a failed reminder if its request has already
+    // been approved or rejected.
+    instance
+        .db
+        .execute(&format!(
+            "UPDATE notification_intents
+             SET status = 'FAILED', last_error_code = 'SMTP_PERMANENT', next_attempt_at = NULL,
+                 dispatch_after = NULL, claim_token = NULL, claim_expires_at = NULL
+             WHERE id = {in_flight}"
+        ))
+        .await;
+    instance
+        .run_ok(&["reference:retry-notification", &in_flight.to_string()])
+        .await;
+    assert_eq!(intent(&instance, in_flight).await.status, "CANCELLED");
+    web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scheduler_and_worker_deliver_notifications_and_reminders() {
+    let instance = Instance::demo().await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, DEMO_REQUESTER).await;
+    let id = submitted(&mut requester, "Scheduled").await;
+    age(&instance, &id.to_string(), "61 seconds").await;
+
+    let scheduler = instance.spawn(&["schedule:work"]);
+    let worker = instance.spawn(&["queue:work", "--sleep", "1"]);
+    let processes = [
+        Process {
+            child: scheduler,
+            address: web.address,
+        },
+        Process {
+            child: worker,
+            address: web.address,
+        },
+    ];
+
+    // Within two scheduler minutes the submission and the reminder for the
+    // demo approver are delivered, without any manual command.
+    let delivered = eventually(Duration::from_secs(150), || async {
+        let all = intents(&instance).await;
+        all.len() == 2 && all.iter().all(|intent| intent.status == "SENT")
+    })
+    .await;
+    let all = intents(&instance).await;
+    assert!(delivered, "{all:?}");
+    let kinds: Vec<&str> = all.iter().map(|intent| intent.kind.as_str()).collect();
+    assert_eq!(kinds, vec!["SUBMITTED", "REMINDER"]);
+    for intent in &all {
+        assert!(captured(&instance, intent.id).is_some());
+    }
+    let reminder = captured(&instance, all[1].id).unwrap();
+    assert_eq!(
+        reminder["subject"],
+        format!("Request #{id} awaiting decision")
+    );
+    for process in processes {
+        process.stop().await;
+    }
+    web.stop().await;
+}

@@ -1,0 +1,29 @@
+{#
+  resources/views/app.html: Inertia root view.
+
+  Description:
+  Renders the initial HTML document, the Vite asset tags for the client
+  entry point and the current page component, and the Inertia mount point.
+
+  Author: id774 (More info: https://id774.net)
+  Source Code: https://github.com/id774/laravel-rust-spa-reference
+  License: The GPL version 3, or LGPL version 3 (Dual License).
+  Contact: idnanashi@gmail.com
+
+  Version History:
+  v1.0 2026-12-09
+       Initial release.
+-#}
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        {{ vite_react_refresh() }}
+        {{ vite("resources/js/app.tsx", "resources/js/pages/" ~ page.component ~ ".tsx") }}
+        {{ inertia_head }}
+    </head>
+    <body>
+        {{ inertia }}
+    </body>
+</html>

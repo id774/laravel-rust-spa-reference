@@ -1,0 +1,102 @@
+# compose.yaml: Docker Compose configuration for deployment without dependence
+# on a specific provider.
+#
+# Description:
+# Runs the deployment mode of the application with persistent PostgreSQL and
+# private file storage volumes. The web, queue worker, and scheduler roles
+# use one image and restart when they stop unexpectedly. The worker receives
+# 150 seconds to finish after termination is requested. The database has no
+# published port. The web port is published on the address in
+# REFERENCE_WEB_BIND for the operator-managed HTTPS ingress, and
+# REFERENCE_TRUSTED_PROXIES lists that ingress peer as the web process sees
+# it. The application key, database credentials, URL, and SMTP settings come
+# from the environment, for example an untracked .env file, and are never
+# stored in this file. The tool service runs one-shot operations such as
+# migrations and account provisioning. This deployment configuration never
+# provisions demo accounts and does not use a mail capture directory.
+#
+# Author: id774 (More info: https://id774.net)
+# Source Code: https://github.com/id774/laravel-rust-spa-reference
+# License: The GPL version 3, or LGPL version 3 (Dual License).
+# Contact: idnanashi@gmail.com
+
+name: reference
+
+x-application: &application
+  image: laravel-rust-spa-reference:local
+  build:
+    context: .
+  init: true
+  depends_on:
+    postgres:
+      condition: service_healthy
+  environment:
+    APP_NAME: Request Approval Reference
+    APP_MODE: deployment
+    APP_ENV: production
+    APP_DEBUG: 'false'
+    APP_URL: ${APP_URL:?Set APP_URL to the canonical HTTPS origin}
+    APP_KEY: ${APP_KEY:?Set APP_KEY to a generated application key}
+    REFERENCE_TRUSTED_PROXIES: ${REFERENCE_TRUSTED_PROXIES:?Set REFERENCE_TRUSTED_PROXIES to the ingress peer addresses}
+    DB_CONNECTION: postgres
+    DATABASE_URL: postgres://${POSTGRES_USER:?Set POSTGRES_USER}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:?Set POSTGRES_DB}
+    SESSION_DRIVER: database
+    SESSION_LIFETIME: '120'
+    SESSION_ENCRYPT: 'true'
+    SESSION_SECURE_COOKIE: 'true'
+    SESSION_SAME_SITE: lax
+    CACHE_STORE: database
+    QUEUE_CONNECTION: database
+    MAIL_MAILER: smtp
+    MAIL_FROM_ADDRESS: ${MAIL_FROM_ADDRESS:?Set MAIL_FROM_ADDRESS}
+    MAIL_FROM_NAME: ${MAIL_FROM_NAME:?Set MAIL_FROM_NAME}
+    REFERENCE_SMTP_HOST: ${REFERENCE_SMTP_HOST:?Set REFERENCE_SMTP_HOST}
+    REFERENCE_SMTP_PORT: ${REFERENCE_SMTP_PORT:?Set REFERENCE_SMTP_PORT}
+    REFERENCE_SMTP_TLS: ${REFERENCE_SMTP_TLS:?Set REFERENCE_SMTP_TLS to starttls or implicit}
+    REFERENCE_SMTP_USERNAME: ${REFERENCE_SMTP_USERNAME:-}
+    REFERENCE_SMTP_PASSWORD: ${REFERENCE_SMTP_PASSWORD:-}
+    REFERENCE_PRIVATE_STORAGE_ROOT: /var/lib/reference/private
+    LOG_LEVEL: ${LOG_LEVEL:-info}
+  volumes:
+    - files:/var/lib/reference/private
+
+services:
+  postgres:
+    image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready --username "$$POSTGRES_USER" --dbname "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  tool:
+    <<: *application
+    profiles: [tools]
+
+  web:
+    <<: *application
+    ports:
+      - '${REFERENCE_WEB_BIND:?Set REFERENCE_WEB_BIND to the address for the ingress}:8000:8000'
+    restart: unless-stopped
+
+  worker:
+    <<: *application
+    command: ['queue:work']
+    stop_grace_period: 150s
+    restart: unless-stopped
+
+  scheduler:
+    <<: *application
+    command: ['schedule:work']
+    restart: unless-stopped
+
+volumes:
+  database:
+  files:

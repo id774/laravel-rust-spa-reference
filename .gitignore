@@ -1,0 +1,22 @@
+# .gitignore: Paths excluded from version control.
+#
+# Description:
+# Excludes dependencies, build output, local environment files, private
+# storage, captured mail, and test artifacts.
+#
+# Author: id774 (More info: https://id774.net)
+# Source Code: https://github.com/id774/laravel-rust-spa-reference
+# License: The GPL version 3, or LGPL version 3 (Dual License).
+# Contact: idnanashi@gmail.com
+
+/target/
+/node_modules/
+/public/build/
+/public/hot
+/storage/
+/.env
+/.env.*
+!/.env.example
+/test-results/
+/playwright-report/
+*.log
