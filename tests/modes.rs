@@ -455,6 +455,77 @@ async fn invalid_configuration_stops_every_role_with_a_safe_diagnostic() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_binary_requires_canonical_deployment_origins_and_encrypted_sessions() {
+    let mut deployment = Instance::deployment("192.0.2.10").await;
+    for url in [
+        "http://reference.example.test",
+        "https://reference.example.test/path",
+        "https://reference.example.test?x=1",
+        "https://reference.example.test#fragment",
+        "https://user:validation-only@reference.example.test",
+        "https://",
+        "https://reference.example.test:99999",
+        "https://reference.example.test/",
+    ] {
+        deployment.set("APP_URL", url);
+        assert_all_roles_refuse(
+            &deployment,
+            "APP_URL must be a canonical HTTPS origin in deployment mode.",
+        )
+        .await;
+    }
+
+    for url in [
+        "https://reference.example.test:8443",
+        "https://[2001:db8::10]:8443",
+        "https://reference.example.test",
+    ] {
+        deployment.set("APP_URL", url);
+        deployment.run_ok(&["reference:check"]).await;
+        deployment.web().await.stop().await;
+    }
+
+    let demo = Instance::demo().await;
+    for (mut instance, email, password) in [
+        (deployment, REQUESTER, PASSWORD),
+        (demo, "requester@example.test", support::DEMO_PASSWORD),
+    ] {
+        instance.set("SESSION_ENCRYPT", "false");
+        assert_all_roles_refuse(&instance, "SESSION_ENCRYPT must be enabled.").await;
+
+        instance.set("SESSION_ENCRYPT", "true");
+        instance.run_ok(&["reference:check"]).await;
+        let web = instance.web().await;
+        let mut client = instance.client(&web);
+        sign_in(&mut client, email, password)
+            .await
+            .assert_status(303);
+        client.get("/requests").await.assert_status(200);
+        assert_eq!(
+            instance
+                .db
+                .count("SELECT count(*) FROM sessions WHERE user_id IS NOT NULL")
+                .await,
+            1
+        );
+        web.stop().await;
+    }
+}
+
+async fn assert_all_roles_refuse(instance: &Instance, diagnostic: &str) {
+    let port = instance.port.to_string();
+    for args in [
+        &["reference:check"][..],
+        &["serve", "--host", "127.0.0.1", "--port", &port],
+        &["queue:work"],
+        &["schedule:work"],
+    ] {
+        let text = refused(&instance.run(args).await, diagnostic);
+        assert!(!text.contains("validation-only"), "URL userinfo leaked");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sessions_requests_and_attachments_survive_a_restart() {
     let instance = Instance::deployment("192.0.2.10").await;
     let web = instance.web().await;

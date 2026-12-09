@@ -871,6 +871,7 @@ configuration variable is supported in Laravel Rust.
 | `APP_URL` | `http://127.0.0.1:8000` in demo. Explicit canonical HTTPS origin in deployment |
 | `REFERENCE_TRUSTED_PROXIES` | Required in deployment, a comma-separated list of one or more ingress peer IP addresses. Unset or empty in demo. See the validation rules below |
 | `DB_CONNECTION`, `DATABASE_URL` | `postgres`, explicit connection URL with external credentials |
+| `REFERENCE_MIGRATION_DATABASE_URL` | Required by the deployment Compose definition for the explicit migration service only. Supplies that service's `DATABASE_URL` |
 | `SESSION_DRIVER`, `SESSION_LIFETIME`, `SESSION_ENCRYPT` | `database`, `120`, `true` |
 | `SESSION_SECURE_COOKIE`, `SESSION_SAME_SITE` | Secure enabled in deployment, disabled only for loopback demo, `lax` in both |
 | `CACHE_STORE`, `QUEUE_CONNECTION` | `database` for both. Use the framework database cache and default database queue |
@@ -947,6 +948,29 @@ the external configuration and restart the affected processes. Do not add a
 provider-specific ingress implementation. Use the framework-resolved client
 address in the sign-in limiter as specified in section 3.2.
 
+Deployment uses distinct PostgreSQL identities for database administration,
+schema migration, and application execution. The PostgreSQL image's bootstrap
+identity is used only for database administration. It is not a connection
+identity of the application. The supplied Compose definition uses the
+non-superuser login roles `reference_migrator` and `reference_runtime` for
+migration and ordinary application execution respectively. Neither role may
+create databases or roles, replicate, or bypass row-level security. The
+runtime role must not own the database, schema, tables, or other application
+objects, inherit elevated privileges, or be able to assume the migration or
+administration role.
+
+In the deployment Compose definition, `POSTGRES_USER`, `POSTGRES_PASSWORD`,
+and `POSTGRES_DB` configure PostgreSQL initialization. `DATABASE_URL` is an
+explicit connection URL for the runtime role and is used by web, worker,
+scheduler, and the ordinary one-shot tool service. The dedicated migration
+service maps `REFERENCE_MIGRATION_DATABASE_URL` to its own `DATABASE_URL` and
+runs the existing migration command. The privileged connection URL and
+bootstrap credentials are not passed to the ordinary application services.
+The migration URL is a Compose input, not a new application runtime setting.
+Connection credentials are supplied externally. An existing externally
+provisioned PostgreSQL deployment uses equivalent role separation and grants.
+The demo retains its separate local composition and startup behavior.
+
 ## 11. Initialization, operational commands, and readiness
 
 ### 11.1 Account provisioning and migrations
@@ -985,6 +1009,34 @@ demo identifiers. Account provisioning and migration are explicit one-shot
 operations and do not require the web process. The demo initialization path
 checks its own account and mode invariants. The sample has no browser-facing
 registration or account administration.
+
+For the supported deployment composition, the operator prepares a dedicated
+database and the migration and runtime login roles before running migrations.
+The migration role owns the application schema and its objects. It may create
+and change those objects as required by the migrations, but it has no cluster
+administration privilege. After migrations, grant the runtime role database
+connection and schema usage, the required table privileges, and usage of
+sequences owned by the runtime tables. Do not grant schema creation, object
+ownership, truncation, or privilege delegation to the runtime role. The
+runtime role reads the migration registry without changing it. It reads and
+inserts users and may update the password and update timestamp through the
+existing user provider. It reads, inserts, and updates requests and
+notification intents. It reads, inserts, and deletes attachment metadata, and
+has the column-level update privilege on the attachment ID required for the
+existing row-locking queries. It reads, inserts, updates, and deletes file
+registry rows. It only reads and inserts audit records. The framework session,
+cache, and database queue tables allow the data operations required by their
+native mechanisms, without granting administrative or schema privileges.
+
+The supplied preparation and grant scripts operate on the dedicated
+application database. Passwords are set outside the tracked files. Run the
+preparation once before the initial migration. Run the grant script after
+migrations and before ordinary application commands and process startup.
+Account provisioning uses the runtime role and does not require schema
+ownership. Subsequent migrations and grants preserve existing business data.
+Do not perform a destructive refresh to establish the role separation. These
+operations are explicit deployment operations and are not performed by the
+web, worker, or scheduler process.
 
 ### 11.2 Application commands
 
@@ -1149,6 +1201,11 @@ implementation has already passed the check.
 | Concurrent or duplicate jobs for an already claimed or sent intent | No second active claim or completed-intent delivery |
 | Recoverable delivery failures on claims one, two, and three | Retry after five and fifteen minutes, then durable `FAILED`, with business state unchanged |
 | Decision commits before an eligible reminder can be claimed | No new reminder delivery for the decided request |
+| Deployment PostgreSQL initialized with the supplied composition | Distinct administration, migration, and runtime identities. Migrations and ordinary application operations succeed using their respective identities |
+| Runtime connection privileges in deployment | No superuser, role creation, database creation, replication, row-level security bypass, elevated role membership, object ownership, schema creation, truncation, audit update or deletion, or migration registry modification. Required business and framework data operations succeed |
+| Repeated deployment migrations and runtime grants | Existing accounts, requests, audit records, and notification intents remain unchanged. No migration is pending |
+| Deployment URL with a path, query, fragment, credentials, missing host, invalid port, or a non-HTTPS scheme | Startup and `reference:check` fail with a safe diagnostic and nonzero exit status |
+| Session encryption disabled in either mode | Startup and `reference:check` fail with a safe diagnostic and nonzero exit status |
 
 For tests of failure precedence, use valid inputs for conditions not being
 tested and arrange the competing failures in the same request. For the native

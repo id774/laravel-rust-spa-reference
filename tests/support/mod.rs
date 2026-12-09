@@ -467,6 +467,16 @@ impl Instance {
         command.spawn().expect("start a process role")
     }
 
+    /// Capture a long-lived role's logs for test assertions.
+    pub fn spawn_logged(&self, args: &[&str], path: &Path) -> Child {
+        let log = std::fs::File::create(path).expect("create the process log");
+        self.command(args)
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("start a process role with logging")
+    }
+
     /// Process the queued jobs that exist now, then stop.
     pub async fn work_queue(&self) -> String {
         self.run_ok(&["queue:work", "--stop-when-empty"]).await

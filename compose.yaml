@@ -11,9 +11,10 @@
 # REFERENCE_TRUSTED_PROXIES lists that ingress peer as the web process sees
 # it. The application key, database credentials, URL, and SMTP settings come
 # from the environment, for example an untracked .env file, and are never
-# stored in this file. The tool service runs one-shot operations such as
-# migrations and account provisioning. This deployment configuration never
-# provisions demo accounts and does not use a mail capture directory.
+# stored in this file. The migrate and tool services use separate connections
+# for migrations and ordinary operations such as account provisioning.
+# This deployment configuration never provisions demo accounts and does not
+# use a mail capture directory.
 #
 # Author: id774 (More info: https://id774.net)
 # Source Code: https://github.com/id774/laravel-rust-spa-reference
@@ -30,7 +31,7 @@ x-application: &application
   depends_on:
     postgres:
       condition: service_healthy
-  environment:
+  environment: &application-environment
     APP_NAME: Request Approval Reference
     APP_MODE: deployment
     APP_ENV: production
@@ -39,7 +40,7 @@ x-application: &application
     APP_KEY: ${APP_KEY:?Set APP_KEY to a generated application key}
     REFERENCE_TRUSTED_PROXIES: ${REFERENCE_TRUSTED_PROXIES:?Set REFERENCE_TRUSTED_PROXIES to the ingress peer addresses}
     DB_CONNECTION: postgres
-    DATABASE_URL: postgres://${POSTGRES_USER:?Set POSTGRES_USER}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:?Set POSTGRES_DB}
+    DATABASE_URL: ${DATABASE_URL:-}
     SESSION_DRIVER: database
     SESSION_LIFETIME: '120'
     SESSION_ENCRYPT: 'true'
@@ -79,6 +80,14 @@ services:
   tool:
     <<: *application
     profiles: [tools]
+
+  migrate:
+    <<: *application
+    profiles: [tools]
+    command: ['migrate', '--force']
+    environment:
+      <<: *application-environment
+      DATABASE_URL: ${REFERENCE_MIGRATION_DATABASE_URL:-}
 
   web:
     <<: *application

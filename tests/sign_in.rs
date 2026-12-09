@@ -231,7 +231,17 @@ async fn a_cache_failure_fails_safely_without_authenticating() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn demo_ignores_forged_forwarding_headers() {
-    let instance = Instance::demo().await;
+    for setting in [None, Some("   ")] {
+        let mut instance = Instance::demo().await;
+        match setting {
+            Some(setting) => instance.set("REFERENCE_TRUSTED_PROXIES", setting),
+            None => instance.unset("REFERENCE_TRUSTED_PROXIES"),
+        }
+        assert_demo_ignores_forged_headers(&instance).await;
+    }
+}
+
+async fn assert_demo_ignores_forged_headers(instance: &Instance) {
     let web = instance.web().await;
     let email = "requester@example.test";
     let mut client = instance.client(&web);
@@ -247,6 +257,7 @@ async fn demo_ignores_forged_forwarding_headers() {
         )
         .await
         .assert_status(303);
+        assert_eq!(credential_error(&mut client).await, CREDENTIAL_ERROR);
     }
     let response = attempt(
         &mut client,
@@ -259,9 +270,17 @@ async fn demo_ignores_forged_forwarding_headers() {
     )
     .await;
     response.assert_status(429);
-    assert_eq!(limiter_entry(&instance, email, "127.0.0.1").await, 1);
-    assert_eq!(limiter_entry(&instance, email, "198.51.100.0").await, 0);
-    assert_eq!(limiter_entry(&instance, email, "203.0.113.99").await, 0);
+    assert_eq!(limiter_entry(instance, email, "127.0.0.1").await, 1);
+    assert_eq!(limiter_entry(instance, email, "198.51.100.0").await, 0);
+    assert_eq!(limiter_entry(instance, email, "203.0.113.99").await, 0);
+    assert_eq!(
+        instance
+            .db
+            .count("SELECT count(*) FROM cache WHERE key LIKE '%rate_limit:%'")
+            .await,
+        1
+    );
+    web.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

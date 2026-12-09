@@ -4,9 +4,10 @@
 # Description:
 # Reads the application key and the database URL from the files named by
 # APP_KEY_FILE and DATABASE_URL_FILE when they are set, so that secrets can
-# come from a private volume instead of the container environment, and then
-# replaces itself with the application binary and the given arguments.
-# Without arguments, the binary runs the web role.
+# come from a private volume instead of the container environment. It
+# checks the database URL in deployment mode, and then replaces itself with
+# the application binary and the given arguments. Without arguments, the
+# binary runs the web role.
 #
 # Usage:
 # container-entrypoint [COMMAND [ARGUMENTS...]]
@@ -34,5 +35,10 @@ if [ -n "${DATABASE_URL_FILE:-}" ]; then
     export DATABASE_URL
 fi
 unset APP_KEY_FILE DATABASE_URL_FILE
+
+if [ "${APP_MODE-deployment}" = deployment ] && [ -z "${DATABASE_URL:-}" ]; then
+    printf '%s\n' 'DATABASE_URL is required in deployment mode.' >&2
+    exit 1
+fi
 
 exec laravel-rust-spa-reference "$@"

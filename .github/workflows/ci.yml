@@ -94,6 +94,8 @@ jobs:
             -e 's|^POSTGRES_USER=.*|POSTGRES_USER=reference|' \
             -e 's|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=validation-only|' \
             -e 's|^POSTGRES_DB=.*|POSTGRES_DB=reference|' \
+            -e 's|^DATABASE_URL=.*|DATABASE_URL=postgres://reference_runtime:validation-only@postgres:5432/reference|' \
+            -e 's|^REFERENCE_MIGRATION_DATABASE_URL=.*|REFERENCE_MIGRATION_DATABASE_URL=postgres://reference_migrator:validation-only@postgres:5432/reference|' \
             -e 's|^MAIL_FROM_ADDRESS=.*|MAIL_FROM_ADDRESS=reference@example.test|' \
             -e 's|^MAIL_FROM_NAME=.*|MAIL_FROM_NAME=Reference Application|' \
             -e 's|^REFERENCE_SMTP_HOST=.*|REFERENCE_SMTP_HOST=smtp.example.test|' \
@@ -101,6 +103,8 @@ jobs:
             -e 's|^REFERENCE_SMTP_TLS=.*|REFERENCE_SMTP_TLS=starttls|' \
             "$env_file"
           docker compose --env-file "$env_file" --file compose.yaml config --quiet
+      - name: Verify deployment database roles and runtime operations
+        run: ./tests/deployment-compose.sh
       - name: Start, inspect, and reset the local demonstration
         run: |
           ./scripts/demo.sh

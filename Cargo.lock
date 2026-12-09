@@ -2176,6 +2176,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-rustls",
  "tracing",
+ "url",
 ]
 
 [[package]]

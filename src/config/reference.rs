@@ -19,13 +19,18 @@ use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
 use laravel::config::Section;
+use url::Url;
 
-/// The environment variables that the application itself owns.
+/// Application-owned settings and the original deployment URL input.
 #[derive(Clone, Section)]
 pub struct Reference {
     /// The runtime mode, either `deployment` or `demo`.
     #[env("APP_MODE", default = "deployment")]
     pub mode: String,
+
+    // The framework removes trailing slashes before exposing its effective URL.
+    #[env("APP_URL")]
+    app_url: Option<String>,
 
     /// The absolute private directory that holds attachment objects.
     #[env("REFERENCE_PRIVATE_STORAGE_ROOT")]
@@ -153,6 +158,7 @@ pub fn validate_config(config: &laravel::config::Config) -> laravel::Result<Sett
             config.session.driver,
             laravel::config::session::Driver::Database
         ),
+        session_encrypted: config.session.encrypt,
         session_secure: config.session.secure,
         cache: config.cache.default.clone(),
         queue: config.queue.default.clone(),
@@ -167,13 +173,32 @@ pub fn validate_config(config: &laravel::config::Config) -> laravel::Result<Sett
 struct Framework {
     mailer: String,
     session_database: bool,
+    session_encrypted: bool,
     session_secure: Option<bool>,
     cache: String,
     queue: String,
     url: String,
 }
 
-fn check_framework(mode: Mode, framework: &Framework, problems: &mut Vec<String>) {
+fn is_canonical_https_origin(input: &str) -> bool {
+    Url::parse(input).is_ok_and(|parsed| {
+        parsed.scheme() == "https"
+            && parsed.has_host()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.path() == "/"
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && parsed.origin().ascii_serialization() == input
+    })
+}
+
+fn check_framework(
+    mode: Mode,
+    app_url: Option<&str>,
+    framework: &Framework,
+    problems: &mut Vec<String>,
+) {
     let mailer = match mode {
         Mode::Demo => "capture",
         Mode::Deployment => "smtp",
@@ -184,6 +209,9 @@ fn check_framework(mode: Mode, framework: &Framework, problems: &mut Vec<String>
     if !framework.session_database {
         problems.push("SESSION_DRIVER must be `database`.".to_owned());
     }
+    if !framework.session_encrypted {
+        problems.push("SESSION_ENCRYPT must be enabled.".to_owned());
+    }
     if framework.cache != "database" {
         problems.push("CACHE_STORE must be `database`.".to_owned());
     }
@@ -191,8 +219,9 @@ fn check_framework(mode: Mode, framework: &Framework, problems: &mut Vec<String>
         problems.push("QUEUE_CONNECTION must be `database`.".to_owned());
     }
     if mode == Mode::Deployment {
-        if !framework.url.starts_with("https://") {
-            problems.push("APP_URL must be an HTTPS origin in deployment mode.".to_owned());
+        if app_url != Some(framework.url.as_str()) || !is_canonical_https_origin(&framework.url) {
+            problems
+                .push("APP_URL must be a canonical HTTPS origin in deployment mode.".to_owned());
         }
         if framework.session_secure != Some(true) {
             problems.push("SESSION_SECURE_COOKIE must be enabled in deployment mode.".to_owned());
@@ -309,7 +338,7 @@ fn validate(
 
     let trusted_proxies =
         trusted_proxies(mode, reference.trusted_proxies.as_deref(), &mut problems);
-    check_framework(mode, framework, &mut problems);
+    check_framework(mode, reference.app_url.as_deref(), framework, &mut problems);
 
     if !problems.is_empty() {
         return Err(laravel::Error::msg(format!(
@@ -458,6 +487,7 @@ mod tests {
         Framework {
             mailer: if demo { "capture" } else { "smtp" }.to_owned(),
             session_database: true,
+            session_encrypted: true,
             session_secure: Some(!demo),
             cache: "database".to_owned(),
             queue: "database".to_owned(),
@@ -499,6 +529,7 @@ mod tests {
     fn reference(mode: &str) -> Reference {
         Reference {
             mode: mode.to_owned(),
+            app_url: Some("https://reference.example.test".to_owned()),
             private_storage_root: Some("/var/lib/reference/private".to_owned()),
             mail_capture_root: None,
             smtp_host: Some("smtp.example.test".to_owned()),
@@ -508,6 +539,31 @@ mod tests {
             smtp_password: None,
             reminder_after_seconds: None,
             trusted_proxies: Some("192.0.2.10".to_owned()),
+        }
+    }
+
+    #[test]
+    fn deployment_accepts_only_canonical_https_origins() {
+        for url in [
+            "https://reference.example.test",
+            "https://reference.example.test:8443",
+            "https://[2001:db8::10]:8443",
+        ] {
+            assert!(is_canonical_https_origin(url));
+        }
+        for url in [
+            "http://reference.example.test",
+            "https://reference.example.test/path",
+            "https://reference.example.test?x=1",
+            "https://reference.example.test#fragment",
+            "https://user:validation-only@reference.example.test",
+            "https://",
+            "https://reference.example.test:99999",
+            "https://reference.example.test/",
+            " https://reference.example.test",
+            "https://reference.example.test:443",
+        ] {
+            assert!(!is_canonical_https_origin(url));
         }
     }
 
