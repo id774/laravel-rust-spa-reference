@@ -291,6 +291,124 @@ describe('text input limits', () => {
     fireEvent.submit(screen.getByRole('search'));
     expect(vi.mocked(router.visit).mock.lastCall?.[0]).toBe(`/approvals?${query}`);
   });
+
+  it('preserves line feeds and tabs in titles and title filters', () => {
+    const title = 'Alpha\nBeta\tGamma';
+    render(<Create />);
+    expect(screen.getByLabelText('Title').tagName).toBe('TEXTAREA');
+    enter('Title', title);
+    enter('Description', 'Description');
+    fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
+    expect(posts).toStrictEqual([
+      { url: '/requests', data: { title, description: 'Description' } },
+    ]);
+    cleanup();
+
+    render(<Edit request={detail()} />);
+    expect(screen.getByLabelText('Title').tagName).toBe('TEXTAREA');
+    enter('Title', title);
+    fireEvent.click(screen.getByRole('button', { name: 'Save draft' }));
+    expect(posts[1]).toStrictEqual({
+      url: '/requests/7',
+      data: { title, description: detail().description, revision: '3' },
+    });
+    cleanup();
+
+    const lists: [string, () => ReactNode][] = [
+      [
+        '/requests',
+        () => (
+          <RequestIndex
+            requests={[]}
+            pagination={pagination}
+            filters={{ q: '', status: null }}
+            canCreate={false}
+          />
+        ),
+      ],
+      [
+        '/approvals',
+        () => (
+          <ApprovalIndex requests={[]} pagination={pagination} filters={{ q: '', status: null }} />
+        ),
+      ],
+    ];
+    for (const [path, page] of lists) {
+      const searches: [string, string][] = [
+        [title, title],
+        [`  ${title} \t`, title],
+        ['\u{FEFF}Alpha', '\u{FEFF}Alpha'],
+        ['\u{0085}Alpha\u{0085}', 'Alpha'],
+      ];
+      for (const [value, expected] of searches) {
+        render(page());
+        expect(screen.getByLabelText('Title contains').tagName).toBe('TEXTAREA');
+        enter('Title contains', value);
+        fireEvent.submit(screen.getByRole('search'));
+        const url = String(vi.mocked(router.visit).mock.lastCall?.[0]);
+        const [base, search = ''] = url.split('?');
+        expect(base).toBe(path);
+        expect(new URLSearchParams(search).get('q')).toBe(expected);
+        cleanup();
+      }
+
+      // A search of whitespace alone omits the title filter.
+      render(page());
+      enter('Title contains', ' \t\n ');
+      fireEvent.submit(screen.getByRole('search'));
+      expect(vi.mocked(router.visit).mock.lastCall?.[0]).toBe(path);
+      cleanup();
+    }
+  });
+});
+
+describe('draft editing', () => {
+  it('keeps_the_edit_revision_when_page_properties_refresh', () => {
+    const original = detail({
+      revision: '3',
+      title: 'Original title',
+      description: 'Original description',
+    });
+    const refreshed = detail({
+      revision: '4',
+      title: 'Remote title',
+      description: 'Remote description',
+    });
+    const title = () => screen.getByLabelText('Title') as HTMLTextAreaElement;
+    const description = () => screen.getByLabelText('Description') as HTMLTextAreaElement;
+    const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save draft' }));
+
+    const { rerender } = render(<Edit request={original} />);
+    fireEvent.change(title(), { target: { value: 'Local title' } });
+    fireEvent.change(description(), { target: { value: '' } });
+    save();
+    expect(posts[0]).toStrictEqual({
+      url: '/requests/7',
+      data: { title: 'Local title', description: '', revision: '3' },
+    });
+
+    // New page properties after a validation redirect keep the form state.
+    rerender(<Edit request={refreshed} />);
+    expect(title().value).toBe('Local title');
+    expect(description().value).toBe('');
+    fireEvent.change(description(), { target: { value: 'Corrected description' } });
+    save();
+    expect(posts[1]).toStrictEqual({
+      url: '/requests/7',
+      data: { title: 'Local title', description: 'Corrected description', revision: '3' },
+    });
+    cleanup();
+
+    // A freshly opened edit page starts from the latest request.
+    render(<Edit request={refreshed} />);
+    expect(title().value).toBe('Remote title');
+    fireEvent.change(title(), { target: { value: 'Fresh title' } });
+    save();
+    expect(posts[2]).toStrictEqual({
+      url: '/requests/7',
+      data: { title: 'Fresh title', description: 'Remote description', revision: '4' },
+    });
+  });
 });
 
 describe('error page', () => {

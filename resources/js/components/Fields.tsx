@@ -74,7 +74,8 @@ export function TextAreaField({
   error,
   onChange,
   maxLength,
-}: FieldProps & { maxLength?: number }) {
+  rows = 6,
+}: FieldProps & { maxLength?: number; rows?: number }) {
   const errorId = `${name}-error`;
   return (
     <div className="mb-4">
@@ -85,7 +86,7 @@ export function TextAreaField({
         id={name}
         name={name}
         value={value}
-        rows={6}
+        rows={rows}
         maxLength={maxLength}
         aria-invalid={error !== undefined}
         aria-describedby={error !== undefined ? errorId : undefined}
