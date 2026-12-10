@@ -36,7 +36,7 @@ pub async fn store(Params(id): Params<String>, request: Request) -> laravel::Res
     let form = Form::read(&request);
     let mut errors = Vec::new();
     let revision = input::revision(&form, &mut errors);
-    let file = match form.file("file") {
+    let file = match form.attachment_file() {
         Ok((name, bytes)) => match validate_file(&name, bytes) {
             Ok(file) => Some(file),
             Err(message) => {

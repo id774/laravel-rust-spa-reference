@@ -403,7 +403,7 @@ async fn downloads_are_private_and_authorized() {
     let id = create_request(&mut requester, "Private", "Download").await;
     let second = create_request(&mut requester, "Second", "Other parent").await;
     let content = pdf();
-    let attachment = attach(&mut requester, id, "Résumé \"final\".pdf", &content).await;
+    let attachment = attach(&mut requester, id, r#"Résumé \"final\".pdf"#, &content).await;
     let url = attachment["downloadUrl"].as_str().unwrap().to_owned();
     let attachment_id = attachment["id"].as_str().unwrap().to_owned();
 
@@ -982,4 +982,529 @@ async fn an_upload_and_a_submission_with_one_revision_have_one_winner() {
         instance.db.count("SELECT count(*) FROM attachments").await
     );
     web.stop().await;
+}
+
+/// The business rows and registry entries that a rejected upload must leave
+/// unchanged.
+async fn upload_state(instance: &Instance) -> String {
+    instance
+        .db
+        .text(
+            "SELECT json_build_array(
+                 (SELECT coalesce(json_agg(r ORDER BY r.id), '[]') FROM requests r),
+                 (SELECT coalesce(json_agg(t ORDER BY t.id), '[]') FROM attachments t),
+                 (SELECT coalesce(json_agg(f ORDER BY f.storage_key), '[]') FROM file_objects f),
+                 (SELECT coalesce(json_agg(a ORDER BY a.id), '[]') FROM audit_records a),
+                 (SELECT coalesce(json_agg(n ORDER BY n.id), '[]') FROM notification_intents n)
+             )::text",
+        )
+        .await
+        .unwrap()
+}
+
+/// Send multipart parts to the attachment route of a request.
+async fn upload_parts(client: &mut HttpClient, id: i64, parts: Vec<Part>) -> support::Response {
+    client
+        .visit(
+            "POST",
+            &format!("/requests/{id}/attachments"),
+            Body::Multipart(parts),
+        )
+        .await
+}
+
+/// A text part with arbitrary bytes, such as a value that isn't UTF-8.
+fn raw_text_part(name: &str, bytes: &[u8]) -> Part {
+    Part {
+        name: name.to_owned(),
+        filename: None,
+        content_type: None,
+        bytes: bytes.to_vec(),
+    }
+}
+
+/// Verify that the latest attachment of a request has the expected stored
+/// name everywhere it appears, and that its download is intact.
+async fn assert_stored_name(
+    instance: &Instance,
+    client: &mut HttpClient,
+    id: i64,
+    response: &support::Response,
+    revision: i64,
+    name: &str,
+    encoded: Option<&str>,
+) {
+    response.assert_status(303);
+    assert_eq!(response.location(), format!("/requests/{id}"));
+    let shown = detail(client, id).await;
+    assert_eq!(shown["flash"]["feedback"]["kind"], "success", "{shown}");
+    assert_eq!(
+        shown["flash"]["feedback"]["message"],
+        "The attachment was added."
+    );
+    assert_eq!(revision_of(instance, id).await, revision + 1);
+    let attachment = shown["props"]["request"]["attachments"]
+        .as_array()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
+    assert_eq!(attachment["name"], name);
+    let attachment_id = attachment["id"].as_str().unwrap().to_owned();
+    let row = instance
+        .db
+        .rows(&format!(
+            "SELECT original_name, storage_key::text, size_bytes FROM attachments
+             WHERE id = {attachment_id}"
+        ))
+        .await;
+    assert_eq!(row[0].get::<_, String>(0), name);
+    let key: String = row[0].get(1);
+    assert_eq!(row[0].get::<_, i64>(2), i64::try_from(pdf().len()).unwrap());
+    assert!(!key.contains(name) && !name.contains(&key));
+    assert_eq!(std::fs::read(object_path(instance, &key)).unwrap(), pdf());
+    assert_eq!(
+        instance
+            .db
+            .text(&format!(
+                "SELECT changes->>'name' FROM audit_records
+                 WHERE request_id = {id} AND operation = 'ATTACHMENT_ADDED'
+                   AND changes->>'attachmentId' = '{attachment_id}'"
+            ))
+            .await
+            .unwrap(),
+        name
+    );
+
+    let download = client
+        .get(attachment["downloadUrl"].as_str().unwrap())
+        .await;
+    download.assert_status(200);
+    assert_eq!(download.body, pdf());
+    assert_eq!(
+        download.header("content-type"),
+        Some("application/octet-stream")
+    );
+    assert_eq!(download.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(download.header("cache-control"), Some("private, no-store"));
+    let length = pdf().len().to_string();
+    assert_eq!(download.header("content-length"), Some(length.as_str()));
+    let disposition = download.header("content-disposition").unwrap();
+    assert!(disposition.starts_with("attachment;"), "{disposition}");
+    match encoded {
+        Some(encoded) => assert!(
+            disposition.contains(&format!("filename*=UTF-8''{encoded}")),
+            "{disposition}"
+        ),
+        None => assert_eq!(disposition, format!("attachment; filename=\"{name}\"")),
+    }
+    assert!(!disposition.contains(&key));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn browser_filenames_are_preserved_without_percent_decoding() {
+    let instance = deployment().await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    let id = create_request(&mut requester, "Names", "Original filenames").await;
+    detail(&mut requester, id).await;
+
+    // A browser replaces each double quote in the filename parameter with
+    // %22 and sends the original name as a text field.
+    let long = format!("\"{}\".pdf", "a".repeat(249));
+    assert_eq!(long.chars().count(), 255);
+    let long_encoded = long.replace('"', "%22");
+    let cases: Vec<(&str, Option<&str>, &str, &str)> = vec![
+        (
+            "report%222026%22.pdf",
+            Some("report\"2026\".pdf"),
+            "report\"2026\".pdf",
+            "report%222026%22.pdf",
+        ),
+        (
+            "report%222026%22.pdf",
+            Some("report%222026%22.pdf"),
+            "report%222026%22.pdf",
+            "report%25222026%2522.pdf",
+        ),
+        (
+            "Résumé%22.pdf",
+            Some("Résumé\".pdf"),
+            "Résumé\".pdf",
+            "R%C3%A9sum%C3%A9%22.pdf",
+        ),
+        (
+            "report%222026%22.pdf",
+            None,
+            "report%222026%22.pdf",
+            "report%25222026%2522.pdf",
+        ),
+        (
+            r#"Résumé \"final\".pdf"#,
+            None,
+            "Résumé \"final\".pdf",
+            "R%C3%A9sum%C3%A9%20%22final%22.pdf",
+        ),
+        (&long_encoded, Some(&long), &long, &long_encoded),
+    ];
+    for (filename, original, stored, encoded) in cases {
+        let revision = revision_of(&instance, id).await;
+        let mut parts = vec![
+            Part::file("file", filename, "application/pdf", &pdf()),
+            Part::text("revision", &revision.to_string()),
+        ];
+        if let Some(original) = original {
+            parts.push(Part::text("originalName", original));
+        }
+        let response = upload_parts(&mut requester, id, parts).await;
+        assert_stored_name(
+            &instance,
+            &mut requester,
+            id,
+            &response,
+            revision,
+            stored,
+            Some(encoded),
+        )
+        .await;
+    }
+    let names: Vec<String> = detail(&mut requester, id).await["props"]["request"]["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names[0], "report\"2026\".pdf");
+    assert_eq!(names[1], "report%222026%22.pdf");
+    assert_ne!(names[0], names[1]);
+    web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_original_filenames_leave_no_attachment_changes() {
+    let instance = deployment().await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    let id = create_request(&mut requester, "Names", "Invalid originals").await;
+    detail(&mut requester, id).await;
+    let revision = revision_of(&instance, id).await.to_string();
+    let file = |filename: &str| Part::file("file", filename, "application/pdf", &pdf());
+
+    let too_long = "a".repeat(252) + ".pdf";
+    let mut cases: Vec<Vec<Part>> = vec![
+        vec![file("report.pdf"), Part::text("originalName", "other.pdf")],
+        vec![
+            file("report.pdf"),
+            Part::text("originalName", "report.pdf"),
+            Part::text("originalName", "report.pdf"),
+        ],
+        vec![
+            file("report.pdf"),
+            Part::text("originalName", "report.pdf"),
+            Part::text("originalName", "other.pdf"),
+        ],
+        vec![
+            file("report.pdf"),
+            Part::file("originalName", "report.pdf", "text/plain", b"report.pdf"),
+        ],
+        vec![
+            file("report.pdf"),
+            raw_text_part("originalName", b"report\xff.pdf"),
+        ],
+        vec![file(&too_long), Part::text("originalName", &too_long)],
+    ];
+    for original in [
+        "", ".", "..", "a\0.pdf", "a\r.pdf", "a\n.pdf", "a\t.pdf", "a/b.pdf", "a\\b.pdf",
+    ] {
+        cases.push(vec![
+            file("report.pdf"),
+            Part::text("originalName", original),
+        ]);
+    }
+    // The existing extension, signature, and size checks still apply to a
+    // consistent original name.
+    cases.push(vec![
+        Part::file("file", "image.gif", "image/gif", b"GIF89a"),
+        Part::text("originalName", "image.gif"),
+    ]);
+    cases.push(vec![
+        Part::file("file", "image.png", "image/png", &pdf()),
+        Part::text("originalName", "image.png"),
+    ]);
+    cases.push(vec![
+        Part::file("file", "empty.pdf", "application/pdf", b""),
+        Part::text("originalName", "empty.pdf"),
+    ]);
+    let mut largest = pdf();
+    largest.resize(10 * 1024 * 1024 + 1, b' ');
+    cases.push(vec![
+        Part::file("file", "large.pdf", "application/pdf", &largest),
+        Part::text("originalName", "large.pdf"),
+    ]);
+
+    let before = (upload_state(&instance).await, objects(&instance));
+    for (index, mut parts) in cases.into_iter().enumerate() {
+        parts.push(Part::text("revision", &revision));
+        let response = upload_parts(&mut requester, id, parts).await;
+        response.assert_status(303);
+        assert_eq!(response.location(), format!("/requests/{id}"), "{index}");
+        let shown = detail(&mut requester, id).await;
+        assert!(
+            shown["props"]["errors"]["file"].is_string(),
+            "{index}: {shown}"
+        );
+        assert!(shown["flash"]["feedback"].is_null(), "{index}: {shown}");
+        assert_eq!(
+            (upload_state(&instance).await, objects(&instance)),
+            before,
+            "{index}"
+        );
+    }
+
+    // A direct upload without the field keeps its parsed filename.
+    let response = upload_parts(
+        &mut requester,
+        id,
+        vec![file("direct.pdf"), Part::text("revision", &revision)],
+    )
+    .await;
+    assert_stored_name(
+        &instance,
+        &mut requester,
+        id,
+        &response,
+        revision.parse().unwrap(),
+        "direct.pdf",
+        None,
+    )
+    .await;
+    web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_disposition_does_not_create_an_attachment() {
+    let instance = deployment().await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    let id = create_request(&mut requester, "Files", "Dispositions").await;
+    detail(&mut requester, id).await;
+
+    let body = |headers: &str| {
+        let mut body = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"revision\"\r\n\r\n1\r\n\
+             --b\r\n{headers}Content-Type: application/pdf\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(&pdf());
+        body.extend_from_slice(b"\r\n--b--\r\n");
+        body
+    };
+    let disposition = |value: &str| format!("Content-Disposition: {value}\r\n");
+    let mut cases: Vec<String> = [
+        r#"form-data; name="file"; name="other"; filename="report.pdf""#,
+        r#"form-data; name="file"; NAME="file"; filename="report.pdf""#,
+        r#"form-data; name="file"; filename="first.pdf"; FILENAME="second.pdf""#,
+        r#"form-data; name="file"; filename="first.pdf"; filename="first.pdf""#,
+        r#"form-data; name="file"; filename="report.pdf"#,
+        r#"form-data; name="file"; filename="report.pdf"extra"#,
+        r#"form-data; name="file"; filename="report.pdf"; bad"#,
+        r#"form-data; name="file"; filename=report file.pdf"#,
+        r#"form-data; name="file"; filename="report.pdf"; x=1; X=2"#,
+        r#"form-data; name="file"; filename="report.pdf\"#,
+        r#"form-data; filename="report.pdf""#,
+    ]
+    .iter()
+    .map(|value| disposition(value))
+    .collect();
+    let valid = r#"form-data; name="file"; filename="report.pdf""#;
+    cases.push(disposition(valid) + &disposition(valid));
+    cases
+        .push(disposition(valid) + &disposition(r#"form-data; name="file"; filename="other.pdf""#));
+    cases.push(disposition(valid) + &format!("content-disposition: {valid}\r\n"));
+    cases.push(String::new());
+
+    let before = (upload_state(&instance).await, objects(&instance));
+    for headers in &cases {
+        let response = requester
+            .visit(
+                "POST",
+                &format!("/requests/{id}/attachments"),
+                Body::Raw("multipart/form-data; boundary=b".to_owned(), body(headers)),
+            )
+            .await;
+        let message = file_error(&mut requester, id, &response).await;
+        assert!(!message.is_empty(), "{headers:?}");
+        let shown = detail(&mut requester, id).await;
+        assert!(shown["flash"]["feedback"].is_null(), "{headers:?}: {shown}");
+        assert_eq!(shown["props"]["request"]["attachments"], json!([]));
+        assert_eq!(
+            (upload_state(&instance).await, objects(&instance)),
+            before,
+            "{headers:?}"
+        );
+    }
+
+    // A valid quoted filename is stored under the same conditions.
+    let response = requester
+        .visit(
+            "POST",
+            &format!("/requests/{id}/attachments"),
+            Body::Raw(
+                "multipart/form-data; boundary=b".to_owned(),
+                body(&disposition(
+                    r#"form-data; name="file"; filename="a \"b\"; c.pdf""#,
+                )),
+            ),
+        )
+        .await;
+    assert_stored_name(
+        &instance,
+        &mut requester,
+        id,
+        &response,
+        1,
+        "a \"b\"; c.pdf",
+        Some("a%20%22b%22%3B%20c.pdf"),
+    )
+    .await;
+    web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn detail_and_edit_reads_use_one_request_snapshot() {
+    for page in ["Requests/Show", "Requests/Edit"] {
+        let instance = deployment().await;
+        let web = instance.web().await;
+        let mut requester = signed_in(&instance, &web, REQUESTER).await;
+        let owner = instance.user_id(REQUESTER).await;
+        let id = create_request(&mut requester, "Snapshot", "Attachments").await;
+        let first = attach(&mut requester, id, "first.pdf", &pdf()).await;
+        let second = attach(&mut requester, id, "second.pdf", &pdf()).await;
+        let path = if page == "Requests/Edit" {
+            format!("/requests/{id}/edit")
+        } else {
+            format!("/requests/{id}")
+        };
+        let view = |response: &support::Response| {
+            response.assert_status(200);
+            let shown = response.page();
+            assert_eq!(shown["component"], page, "{shown}");
+            let request = &shown["props"]["request"];
+            let attachments: Vec<(String, String)> = request["attachments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| {
+                    (
+                        item["id"].as_str().unwrap().to_owned(),
+                        item["name"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect();
+            (
+                request["revision"].as_str().unwrap().to_owned(),
+                request["status"].as_str().unwrap().to_owned(),
+                attachments,
+            )
+        };
+        let entry = |item: &Value| {
+            (
+                item["id"].as_str().unwrap().to_owned(),
+                item["name"].as_str().unwrap().to_owned(),
+            )
+        };
+        let initial = view(&requester.visit("GET", &path, Body::Empty).await);
+        assert_eq!(
+            initial,
+            (
+                "3".to_owned(),
+                "DRAFT".to_owned(),
+                vec![entry(&first), entry(&second)]
+            )
+        );
+        let removed = second["id"].as_str().unwrap().to_owned();
+
+        // Hold the attachment table so that the page waits after it has read
+        // the request, then remove an attachment as the application would.
+        let holder = instance.db.connection().await;
+        holder
+            .batch_execute("BEGIN; LOCK TABLE attachments IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let (response, ()) = tokio::join!(requester.visit("GET", &path, Body::Empty), async {
+            let waiting = support::eventually(std::time::Duration::from_secs(10), || async {
+                instance
+                    .db
+                    .count(
+                        "SELECT count(*) FROM pg_locks l
+                         JOIN pg_stat_activity a ON a.pid = l.pid
+                         WHERE l.locktype = 'relation' AND NOT l.granted
+                           AND l.relation = 'attachments'::regclass
+                           AND a.wait_event_type = 'Lock'
+                           AND a.query ILIKE '%FROM attachments WHERE request_id%'",
+                    )
+                    .await
+                    == 1
+            })
+            .await;
+            // Commit and release the lock even when the wait failed, so that
+            // the held page finishes.
+            holder
+                .batch_execute(&format!(
+                    "WITH removed AS (
+                         DELETE FROM attachments WHERE id = {removed}
+                         RETURNING storage_key, original_name, media_type, size_bytes
+                     ), objects AS (
+                         UPDATE file_objects
+                         SET state = 'DELETE_PENDING', cleanup_after = statement_timestamp()
+                         WHERE storage_key = (SELECT storage_key FROM removed)
+                     ), request AS (
+                         UPDATE requests
+                         SET revision = revision + 1, updated_at = statement_timestamp()
+                         WHERE id = {id}
+                         RETURNING revision
+                     )
+                     INSERT INTO audit_records
+                         (request_id, actor_id, operation, occurred_at, revision,
+                          from_status, to_status, changes)
+                     SELECT {id}, {owner}, 'ATTACHMENT_REMOVED', statement_timestamp(),
+                            request.revision, 'DRAFT', 'DRAFT',
+                            jsonb_build_object(
+                                'attachmentId', '{removed}',
+                                'name', removed.original_name,
+                                'mediaType', removed.media_type,
+                                'size', removed.size_bytes)
+                     FROM removed, request;
+                     COMMIT"
+                ))
+                .await
+                .unwrap();
+            assert!(waiting, "the attachment read did not wait for the lock");
+        });
+        drop(holder);
+        let committed = (upload_state(&instance).await, objects(&instance));
+
+        // The held page describes the state before the change.
+        assert_eq!(view(&response), initial);
+        assert_eq!(
+            instance
+                .db
+                .text("SELECT string_agg(state, ',' ORDER BY state) FROM file_objects")
+                .await,
+            Some("DELETE_PENDING,LIVE".to_owned())
+        );
+        assert_eq!(committed.1.len(), 2, "no physical deletion");
+
+        // A new page describes the state after the change.
+        let fresh = view(&requester.visit("GET", &path, Body::Empty).await);
+        assert_eq!(
+            fresh,
+            ("4".to_owned(), "DRAFT".to_owned(), vec![entry(&first)])
+        );
+        assert_eq!(
+            (upload_state(&instance).await, objects(&instance)),
+            committed
+        );
+        web.stop().await;
+    }
 }

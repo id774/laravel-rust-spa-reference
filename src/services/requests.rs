@@ -167,52 +167,60 @@ pub async fn list(
     let pattern = like_pattern(q);
     let status = filters.status.map(Status::as_str);
 
-    let total = db::query!(
-        "SELECT count(*) FROM requests r
-         WHERE (
-               {role}::text = 'ADMINISTRATOR'
-               OR ({role}::text = 'APPROVER' AND r.status <> 'DRAFT')
-               OR ({role}::text = 'REQUESTER' AND r.owner_id = {actor_id})
-           )
-           AND ({q}::text = '' OR r.title ILIKE {pattern}::text ESCAPE '!')
-           AND ({status}::text IS NULL OR r.status = {status}::text)"
-    )
-    .scalar::<i64>()
-    .await?
-    .unwrap_or(0);
+    db::transaction(async |tx| {
+        tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .statement()
+            .await?;
+        let total = db::query!(
+            tx,
+            "SELECT count(*) FROM requests r
+             WHERE (
+                   {role}::text = 'ADMINISTRATOR'
+                   OR ({role}::text = 'APPROVER' AND r.status <> 'DRAFT')
+                   OR ({role}::text = 'REQUESTER' AND r.owner_id = {actor_id})
+               )
+               AND ({q}::text = '' OR r.title ILIKE {pattern}::text ESCAPE '!')
+               AND ({status}::text IS NULL OR r.status = {status}::text)"
+        )
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
 
-    let last = last_page(total);
-    if page > last {
-        return Ok(Listing::BeyondLastPage(last));
-    }
-    let offset = (page - 1) * PER_PAGE;
+        let last = last_page(total);
+        if page > last {
+            return Ok(Listing::BeyondLastPage(last));
+        }
+        let offset = (page - 1) * PER_PAGE;
 
-    let items = db::query!(
-        "SELECT r.id, r.owner_id, o.name AS owner_name, r.title, r.description, r.status,
-                r.revision, r.created_at, r.updated_at, r.submitted_at, r.decided_by,
-                d.name AS decider_name, r.decided_at, r.rejection_reason
-         FROM requests r
-         JOIN users o ON o.id = r.owner_id
-         LEFT JOIN users d ON d.id = r.decided_by
-         WHERE (
-               {role}::text = 'ADMINISTRATOR'
-               OR ({role}::text = 'APPROVER' AND r.status <> 'DRAFT')
-               OR ({role}::text = 'REQUESTER' AND r.owner_id = {actor_id})
-           )
-           AND ({q}::text = '' OR r.title ILIKE {pattern}::text ESCAPE '!')
-           AND ({status}::text IS NULL OR r.status = {status}::text)
-         ORDER BY r.updated_at DESC, r.id DESC
-         LIMIT {PER_PAGE} OFFSET {offset}"
-    )
-    .select_as::<RequestRecord>()
-    .await?;
+        let items = db::query!(
+            tx,
+            "SELECT r.id, r.owner_id, o.name AS owner_name, r.title, r.description, r.status,
+                    r.revision, r.created_at, r.updated_at, r.submitted_at, r.decided_by,
+                    d.name AS decider_name, r.decided_at, r.rejection_reason
+             FROM requests r
+             JOIN users o ON o.id = r.owner_id
+             LEFT JOIN users d ON d.id = r.decided_by
+             WHERE (
+                   {role}::text = 'ADMINISTRATOR'
+                   OR ({role}::text = 'APPROVER' AND r.status <> 'DRAFT')
+                   OR ({role}::text = 'REQUESTER' AND r.owner_id = {actor_id})
+               )
+               AND ({q}::text = '' OR r.title ILIKE {pattern}::text ESCAPE '!')
+               AND ({status}::text IS NULL OR r.status = {status}::text)
+             ORDER BY r.updated_at DESC, r.id DESC
+             LIMIT {PER_PAGE} OFFSET {offset}"
+        )
+        .select_as::<RequestRecord>()
+        .await?;
 
-    Ok(Listing::Page(ListPage {
-        items,
-        page,
-        total,
-        last_page: last,
-    }))
+        Ok(Listing::Page(ListPage {
+            items,
+            page,
+            total,
+            last_page: last,
+        }))
+    })
+    .await
 }
 
 /// List submitted requests that the Approver may approve or reject, ordered
@@ -229,42 +237,50 @@ pub async fn approval_queue(
     let actor_id = actor.id;
     let pattern = like_pattern(q);
 
-    let total = db::query!(
-        "SELECT count(*) FROM requests r
-         WHERE r.status = 'SUBMITTED' AND r.owner_id <> {actor_id}
-           AND ({q}::text = '' OR r.title ILIKE {pattern}::text ESCAPE '!')"
-    )
-    .scalar::<i64>()
-    .await?
-    .unwrap_or(0);
+    db::transaction(async |tx| {
+        tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .statement()
+            .await?;
+        let total = db::query!(
+            tx,
+            "SELECT count(*) FROM requests r
+             WHERE r.status = 'SUBMITTED' AND r.owner_id <> {actor_id}
+               AND ({q}::text = '' OR r.title ILIKE {pattern}::text ESCAPE '!')"
+        )
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
 
-    let last = last_page(total);
-    if page > last {
-        return Ok(Listing::BeyondLastPage(last));
-    }
-    let offset = (page - 1) * PER_PAGE;
+        let last = last_page(total);
+        if page > last {
+            return Ok(Listing::BeyondLastPage(last));
+        }
+        let offset = (page - 1) * PER_PAGE;
 
-    let items = db::query!(
-        "SELECT r.id, r.owner_id, o.name AS owner_name, r.title, r.description, r.status,
-                r.revision, r.created_at, r.updated_at, r.submitted_at, r.decided_by,
-                d.name AS decider_name, r.decided_at, r.rejection_reason
-         FROM requests r
-         JOIN users o ON o.id = r.owner_id
-         LEFT JOIN users d ON d.id = r.decided_by
-         WHERE r.status = 'SUBMITTED' AND r.owner_id <> {actor_id}
-           AND ({q}::text = '' OR r.title ILIKE {pattern}::text ESCAPE '!')
-         ORDER BY r.submitted_at ASC, r.id ASC
-         LIMIT {PER_PAGE} OFFSET {offset}"
-    )
-    .select_as::<RequestRecord>()
-    .await?;
+        let items = db::query!(
+            tx,
+            "SELECT r.id, r.owner_id, o.name AS owner_name, r.title, r.description, r.status,
+                    r.revision, r.created_at, r.updated_at, r.submitted_at, r.decided_by,
+                    d.name AS decider_name, r.decided_at, r.rejection_reason
+             FROM requests r
+             JOIN users o ON o.id = r.owner_id
+             LEFT JOIN users d ON d.id = r.decided_by
+             WHERE r.status = 'SUBMITTED' AND r.owner_id <> {actor_id}
+               AND ({q}::text = '' OR r.title ILIKE {pattern}::text ESCAPE '!')
+             ORDER BY r.submitted_at ASC, r.id ASC
+             LIMIT {PER_PAGE} OFFSET {offset}"
+        )
+        .select_as::<RequestRecord>()
+        .await?;
 
-    Ok(Listing::Page(ListPage {
-        items,
-        page,
-        total,
-        last_page: last,
-    }))
+        Ok(Listing::Page(ListPage {
+            items,
+            page,
+            total,
+            last_page: last,
+        }))
+    })
+    .await
 }
 
 /// The locked state of a request that a mutation checks.

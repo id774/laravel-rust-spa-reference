@@ -201,7 +201,7 @@ route in section 11 are not business interfaces.
 | `GET /approvals` | Approver | `q`, `page` | `Approvals/Index` |
 | `POST /requests/{requestId}/approve` | Approver | `revision` | 303 to `/requests/{requestId}` |
 | `POST /requests/{requestId}/reject` | Approver | `revision`, `reason` | 303 to `/requests/{requestId}` |
-| `POST /requests/{requestId}/attachments` | Requester, owner | Multipart `file`, `revision` | 303 to `/requests/{requestId}` |
+| `POST /requests/{requestId}/attachments` | Requester, owner | Multipart `file`, `revision`, `originalName` (optional) | 303 to `/requests/{requestId}` |
 | `GET /requests/{requestId}/attachments/{attachmentId}` | Read permission | None | 200 binary download |
 | `DELETE /requests/{requestId}/attachments/{attachmentId}` | Requester, owner | `revision` | 303 to `/requests/{requestId}` |
 | `GET /admin/audit` | Administrator | `requestId` (optional), `page` | `Admin/Audit` |
@@ -238,6 +238,7 @@ represent business conflicts.
 | `page` | Optional positive integer, default 1 |
 | `requestId` audit filter | Optional positive decimal integer in the signed 64-bit range identifying an existing request. An empty value is invalid when supplied |
 | `file` | One multipart file satisfying section 8 |
+| `originalName` | Optional multipart text field containing the original display filename, validated as in section 8.1 |
 
 Reject invalid values and duplicate values for scalar fields. Validate all
 inputs server-side. Use only explicitly accepted fields for business mutations.
@@ -311,6 +312,12 @@ same filters. An invalid list query returns 400 with a safe error page rather
 than broadening the collection. The Approver's request list can include
 submitted and decided states, but never drafts. The approval queue has a fixed
 submitted-state filter.
+
+Read the request and its attachments for the detail and edit pages from one
+PostgreSQL snapshot. Read the total count and page records for each request,
+approval, and audit list from one snapshot. A later HTTP request may observe
+changes committed since the preceding snapshot. See section 5.1 for the
+read-only transaction boundary.
 
 The UI shall show the current role and provide only the corresponding
 navigation. Use reusable layout, form controls, paginated lists, and validation
@@ -410,19 +417,29 @@ to preserve them.
 
 ### 5.1 Transaction and revision protocol
 
-PostgreSQL transactions use READ COMMITTED isolation. All existing-request
-mutations carry the revision last observed by the caller. Start a transaction,
-lock the request row for update, verify the current authenticated account, role,
-ownership, and readable state, compare the expected revision, then verify the
-required lifecycle state and apply the change. Recheck permission using current
-stored state. A successful mutation increments the revision by exactly one and
-changes `updated_at`. Request creation assigns revision 1. Obtain one
-database-generated UTC operation time after acquiring the required request lock,
-and use that time for all corresponding timestamps within the transaction. A
-failed check, affected-row mismatch, or database error must not leave a partial
-business change. The normal request mutation never automatically retries a stale
+PostgreSQL transactions use READ COMMITTED isolation unless a read-only page
+snapshot is specified below. All existing-request mutations carry the revision
+last observed by the caller. Start a transaction, lock the request row for
+update, verify the current authenticated account, role, ownership, and readable
+state, compare the expected revision, then verify the required lifecycle state
+and apply the change. Recheck permission using current stored state. A
+successful mutation increments the revision by exactly one and changes
+`updated_at`. Request creation assigns revision 1. Obtain one database-generated
+UTC operation time after acquiring the required request lock, and use that time
+for all corresponding timestamps within the transaction. A failed check,
+affected-row mismatch, or database error must not leave a partial business
+change. The normal request mutation never automatically retries a stale
 revision. A retry due to a transient database failure must not occur after an
 uncertain commit.
+
+The request detail and edit reads and the request, approval, and audit list
+reads use separate read-only REPEATABLE READ transactions. Set the isolation
+level and read-only mode before the first data query. Use the same transaction
+connection for all related reads and finish the transaction before rendering
+the response. Preserve the existing authorization checks and their precedence.
+These reads do not lock request rows for mutation or change business data.
+Mutation transactions and the shared-lock download protocol retain READ
+COMMITTED isolation.
 
 The edit form retains the revision associated with its initial title and
 description. A validation redirect may refresh the page properties while
@@ -638,6 +655,23 @@ Reject a malformed multipart closing boundary before beginning storage work.
 After the closing delimiter, permit an empty remainder or optional space and
 tab padding followed by the end of the body or a CRLF and epilogue. Reject
 other characters on the closing delimiter line.
+
+The browser also submits the selected file's original name as the multipart
+text field `originalName`. Browser multipart serialization can represent both
+an original double quote and a literal `%22` as `%22` in the filename parameter.
+When `originalName` is supplied, validate it under the filename rules below.
+Require the filename parameter, after quoted-string parsing, to equal that
+original name with only double quotes replaced by `%22`. Reject repeated,
+non-text, invalid, or inconsistent original names as file field errors. Store
+the original name without trimming or percent decoding. Direct HTTP uploads
+that omit the field retain the parsed filename parameter as their display name.
+
+Require exactly one Content-Disposition header per multipart part. Reject
+missing or repeated disposition headers, malformed parameter syntax, repeated
+parameter names without regard to ASCII case, and unterminated quoted strings
+or quoted pairs. Preserve valid quoted names and their literal percent signs.
+These parsing failures follow the existing upload validation response before
+any storage work begins.
 
 The original name is the display filename and is at most 255 Unicode scalar
 values. Reject an empty name, `.` or `..`, NUL, control characters, and path

@@ -226,6 +226,28 @@ describe('request detail', () => {
       '/requests/7',
     );
   });
+
+  it('preserves the original filename in an attachment upload', () => {
+    const names = ['report"2026".pdf', 'report%222026%22.pdf'];
+    const sent: unknown[] = [];
+    for (const name of names) {
+      cleanup();
+      posts.length = 0;
+      render(<Show request={detail()} actions={{ ...none, addAttachment: true }} />);
+      const file = new File(['%PDF-1.7'], name, { type: 'application/pdf' });
+      fireEvent.change(screen.getByLabelText(/Add an attachment/), { target: { files: [file] } });
+      fireEvent.submit(screen.getByRole('button', { name: 'Upload' }));
+      expect(posts).toHaveLength(1);
+      const post = posts[0] as { url: string; data: Record<string, unknown> };
+      expect(post.url).toBe('/requests/7/attachments');
+      expect(post.data.revision).toBe('3');
+      expect(post.data.file).toBe(file);
+      expect(post.data.originalName).toBe(name);
+      sent.push(post.data.originalName);
+    }
+    expect(sent).toStrictEqual(names);
+    expect(sent[0]).not.toBe(sent[1]);
+  });
 });
 
 describe('text input limits', () => {
