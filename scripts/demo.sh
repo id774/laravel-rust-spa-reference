@@ -40,7 +40,7 @@ URL=http://127.0.0.1:8000
 ROLES="web worker scheduler"
 
 compose() {
-    docker compose --file compose.demo.yaml "$@"
+    docker compose --project-name reference-demo --file compose.demo.yaml "$@"
 }
 
 fail() {
