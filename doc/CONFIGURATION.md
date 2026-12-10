@@ -88,6 +88,9 @@ not additional `.env.example` inputs.
 | `SESSION_ENCRYPT` | `true` in both modes |
 | `SESSION_SECURE_COOKIE` | `false` in demo, `true` in deployment |
 | `SESSION_SAME_SITE` | `lax` |
+| `SESSION_HTTP_ONLY` | `true` |
+| `SESSION_PATH` | `/` |
+| `SESSION_DOMAIN` | Unset |
 | `CACHE_STORE` | `database` |
 | `QUEUE_CONNECTION` | `database` |
 | `MAIL_MAILER` | `capture` in demo, `smtp` in deployment |
@@ -112,6 +115,12 @@ placed in browser assets.
 | `REFERENCE_SMTP_TLS` | Required in deployment | Verified STARTTLS or implicit TLS |
 | `REFERENCE_SMTP_USERNAME`, `REFERENCE_SMTP_PASSWORD` | Both or neither in deployment, absent in demo | Optional mail authentication credentials |
 | `REFERENCE_REMINDER_AFTER_SECONDS` | Positive integer, default 60 in demo or 86400 in deployment | Time a submitted request must wait before becoming reminder-eligible |
+
+Readiness checks resolve symbolic links in existing path components before
+probing private storage. The attachment and demo capture roots must remain
+outside the public asset directory, and neither private root may contain the
+other. Separate directories that have not been created yet are supported.
+Keep the same separation in the deployment's mount configuration.
 
 The supplied Compose definitions use the default reminder periods. The
 application supports the explicit reminder setting through its process

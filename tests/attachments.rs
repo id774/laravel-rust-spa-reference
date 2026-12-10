@@ -392,6 +392,156 @@ Content-Type: application/pdf\r\n\r\n"
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn malformed_multipart_metadata_does_not_create_an_attachment() {
+    let instance = deployment().await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    let id = create_request(&mut requester, "Files", "Attachments").await;
+    detail(&mut requester, id).await;
+
+    // A complete body delimited by the given boundary, with extra header
+    // lines in the file part.
+    let body = |boundary: &str, headers: &str| {
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"revision\"\r\n\r\n1\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+             filename=\"quote.pdf\"\r\nContent-Type: application/pdf\r\n{headers}\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(&pdf());
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        body
+    };
+    let state = async || {
+        instance
+            .db
+            .text(&format!(
+                "SELECT json_build_array(
+                     (SELECT row_to_json(r) FROM requests r WHERE r.id = {id}),
+                     (SELECT coalesce(json_agg(a ORDER BY a.id), '[]') FROM audit_records a),
+                     (SELECT coalesce(json_agg(t ORDER BY t.id), '[]') FROM attachments t),
+                     (SELECT coalesce(json_agg(f ORDER BY f.storage_key), '[]') FROM file_objects f)
+                 )::text"
+            ))
+            .await
+            .unwrap()
+    };
+
+    // The framework rejects metadata that its multipart reader can't parse
+    // with HTTP 400. The application rejects the rest with a file field error.
+    let long = "b".repeat(71);
+    let mut cases: Vec<(String, Vec<u8>, u16)> = [
+        ("multipart/form-data; boundary=b; boundary=b", "b", 400),
+        ("multipart/form-data; boundary=b; boundary=c", "b", 400),
+        ("multipart/form-data; boundary=b; BOUNDARY=b", "b", 400),
+        ("multipart/form-data", "b", 400),
+        ("multipart/form-data; boundary=", "b", 400),
+        ("multipart/form-data; boundary=\"b", "b", 400),
+        ("multipart/form-data; boundary=b\"", "b", 400),
+        ("multipart/form-data; boundary=b; invalid", "b", 400),
+        (&format!("multipart/form-data; boundary={long}"), &long, 303),
+        ("multipart/form-data; boundary=\"b \"", "b ", 303),
+        ("multipart/form-data; boundary=\"a#b\"", "a#b", 303),
+        ("multipart/form-data; boundary=b; x=1; x=2", "b", 303),
+    ]
+    .iter()
+    .map(|(content_type, boundary, status)| {
+        ((*content_type).to_owned(), body(boundary, ""), *status)
+    })
+    .collect();
+    for headers in [
+        "BadHeader\r\n",
+        ": value\r\n",
+        "Bad Name: value\r\n",
+        "X-Test : value\r\n",
+        "X-Test: value\r\n\tcontinued\r\n",
+        "X-Test: value\nmore\r\n",
+        "X-Test: value\rmore\r\n",
+        "X-Test: a\0b\r\n",
+        "X-Test: a\x7fb\r\n",
+    ] {
+        cases.push((
+            "multipart/form-data; boundary=b".to_owned(),
+            body("b", headers),
+            400,
+        ));
+    }
+    let count = |status: u16| cases.iter().filter(|case| case.2 == status).count();
+    assert_eq!((count(400), count(303)), (17, 4));
+
+    let before = (state().await, objects(&instance));
+    for (content_type, bytes, status) in cases {
+        let context = format!("{content_type:?} {:?}", String::from_utf8_lossy(&bytes));
+        let response = requester
+            .visit(
+                "POST",
+                &format!("/requests/{id}/attachments"),
+                Body::Raw(content_type, bytes),
+            )
+            .await;
+        assert_eq!(response.status, status, "{context}");
+        if status == 400 {
+            let page = response.page();
+            assert_eq!(page["component"], "Error", "{context}");
+            assert_eq!(page["props"]["status"], 400, "{context}");
+        } else {
+            assert_eq!(response.location(), format!("/requests/{id}"), "{context}");
+        }
+        let shown = detail(&mut requester, id).await;
+        if status == 303 {
+            assert!(
+                shown["props"]["errors"]["file"].is_string(),
+                "{context}: {shown}"
+            );
+        }
+        assert!(shown["flash"]["feedback"].is_null(), "{shown}");
+        assert_eq!(shown["props"]["request"]["attachments"], json!([]));
+        assert_eq!(shown["props"]["request"]["revision"], "1");
+        assert_eq!((state().await, objects(&instance)), before, "{context}");
+    }
+
+    // Well-formed metadata with an unknown parameter and header is stored.
+    let added = async || {
+        instance
+            .db
+            .count(&format!(
+                "SELECT count(*) FROM audit_records
+                 WHERE request_id = {id} AND operation = 'ATTACHMENT_ADDED'"
+            ))
+            .await
+    };
+    let audits = added().await;
+    let response = requester
+        .visit(
+            "POST",
+            &format!("/requests/{id}/attachments"),
+            Body::Raw(
+                "multipart/form-data; BOUNDARY=\"b\"; x=\"a;b\"".to_owned(),
+                body("b", "X-Extra: value\r\n"),
+            ),
+        )
+        .await;
+    response.assert_status(303);
+    assert_eq!(response.location(), format!("/requests/{id}"));
+    let shown = detail(&mut requester, id).await;
+    assert_eq!(shown["flash"]["feedback"]["kind"], "success", "{shown}");
+    assert_eq!(shown["props"]["request"]["revision"], "2");
+    let attachments = shown["props"]["request"]["attachments"].as_array().unwrap();
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(added().await, audits + 1);
+    assert_eq!(
+        instance
+            .db
+            .count("SELECT count(*) FROM file_objects WHERE state = 'LIVE'")
+            .await,
+        1
+    );
+    let key = key_of(&instance, attachments[0]["id"].as_str().unwrap()).await;
+    assert_eq!(std::fs::read(object_path(&instance, &key)).unwrap(), pdf());
+    web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn downloads_are_private_and_authorized() {
     let instance = deployment().await;
     let web = instance.web().await;
