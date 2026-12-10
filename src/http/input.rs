@@ -16,7 +16,7 @@
 // v1.0 2026-12-09
 //      Initial release.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use laravel::http::Request;
@@ -258,14 +258,7 @@ impl<'de> Deserialize<'de> for Entries {
 ///
 /// Fails when the body isn't a well-formed multipart form.
 pub fn parse_multipart(content_type: &str, body: &[u8]) -> Result<Vec<Part>, MalformedMultipart> {
-    let boundary = content_type
-        .split(';')
-        .skip(1)
-        .filter_map(|parameter| parameter.trim().split_once('='))
-        .find(|(name, _)| name.trim().eq_ignore_ascii_case("boundary"))
-        .map(|(_, value)| value.trim().trim_matches('"').to_owned())
-        .filter(|boundary| !boundary.is_empty() && boundary.len() <= 70)
-        .ok_or(MalformedMultipart)?;
+    let boundary = multipart_boundary(content_type)?;
 
     let delimiter = format!("--{boundary}").into_bytes();
     let separator = format!("\r\n--{boundary}").into_bytes();
@@ -295,6 +288,55 @@ pub fn parse_multipart(content_type: &str, body: &[u8]) -> Result<Vec<Part>, Mal
     }
 }
 
+fn multipart_boundary(content_type: &str) -> Result<String, MalformedMultipart> {
+    if !valid_header_value(content_type) {
+        return Err(MalformedMultipart);
+    }
+    let mut segments = split_parameters(content_type)?.into_iter();
+    if !segments
+        .next()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("multipart/form-data"))
+    {
+        return Err(MalformedMultipart);
+    }
+
+    let mut keys = BTreeSet::new();
+    let mut boundary = None;
+    for segment in segments {
+        let (key, value) = segment.split_once('=').ok_or(MalformedMultipart)?;
+        let key = key.trim_matches([' ', '\t']);
+        if !is_token(key) {
+            return Err(MalformedMultipart);
+        }
+        let key = key.to_ascii_lowercase();
+        let is_boundary = key == "boundary";
+        if !keys.insert(key) {
+            return Err(MalformedMultipart);
+        }
+        let value = unquote(value.trim_matches([' ', '\t']))?;
+        if is_boundary {
+            boundary = Some(value);
+        }
+    }
+
+    boundary
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 70
+                && !value.ends_with(' ')
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&byte))
+        })
+        .ok_or(MalformedMultipart)
+}
+
+fn valid_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| !byte.is_ascii_control() || byte == b'\t')
+}
+
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
@@ -306,14 +348,21 @@ fn parse_part(part: &[u8]) -> Result<Part, MalformedMultipart> {
     let headers = std::str::from_utf8(&part[..split]).map_err(|_| MalformedMultipart)?;
     let bytes = part[split + 4..].to_vec();
 
-    let mut dispositions = headers
-        .split("\r\n")
-        .filter_map(|line| line.split_once(':'))
-        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("content-disposition"))
-        .map(|(_, value)| value.trim());
-    let (Some(disposition), None) = (dispositions.next(), dispositions.next()) else {
-        return Err(MalformedMultipart);
-    };
+    let mut disposition = None;
+    for line in headers.split("\r\n") {
+        let (name, value) = line.split_once(':').ok_or(MalformedMultipart)?;
+        if !is_token(name) || !valid_header_value(value) {
+            return Err(MalformedMultipart);
+        }
+        if name.eq_ignore_ascii_case("content-disposition")
+            && disposition
+                .replace(value.trim_matches([' ', '\t']))
+                .is_some()
+        {
+            return Err(MalformedMultipart);
+        }
+    }
+    let disposition = disposition.ok_or(MalformedMultipart)?;
     let mut segments = split_parameters(disposition)?.into_iter();
     if !segments
         .next()
@@ -322,26 +371,25 @@ fn parse_part(part: &[u8]) -> Result<Part, MalformedMultipart> {
         return Err(MalformedMultipart);
     }
 
-    let mut keys = Vec::new();
+    let mut keys = BTreeSet::new();
     let mut name = None;
     let mut filename = None;
     for segment in segments {
         let (key, value) = segment.split_once('=').ok_or(MalformedMultipart)?;
-        let key = key.trim();
+        let key = key.trim_matches([' ', '\t']);
         if !is_token(key) {
             return Err(MalformedMultipart);
         }
         let key = key.to_ascii_lowercase();
-        if keys.contains(&key) {
+        if !keys.insert(key.clone()) {
             return Err(MalformedMultipart);
         }
-        let value = unquote(value.trim())?;
+        let value = unquote(value.trim_matches([' ', '\t']))?;
         match key.as_str() {
             "name" => name = Some(value),
             "filename" => filename = Some(value),
             _ => {}
         }
-        keys.push(key);
     }
 
     Ok(Part {
@@ -372,14 +420,18 @@ fn split_parameters(value: &str) -> Result<Vec<String>, MalformedMultipart> {
                 quoted = !quoted;
                 current.push(character);
             }
-            ';' if !quoted => segments.push(std::mem::take(&mut current).trim().to_owned()),
+            ';' if !quoted => segments.push(
+                std::mem::take(&mut current)
+                    .trim_matches([' ', '\t'])
+                    .to_owned(),
+            ),
             _ => current.push(character),
         }
     }
     if quoted || escaped {
         return Err(MalformedMultipart);
     }
-    segments.push(current.trim().to_owned());
+    segments.push(current.trim_matches([' ', '\t']).to_owned());
     Ok(segments)
 }
 
@@ -808,6 +860,166 @@ Content-Disposition: form-data; name=\"file\"; filename=\"a.pdf\"\r\n\r\n%PDF-1\
                 "{value}"
             );
         }
+    }
+
+    /// A form with a revision and a PDF part, delimited by a boundary, with
+    /// extra header lines in the file part.
+    fn upload_body(boundary: &str, headers: &str) -> Vec<u8> {
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"revision\"\r\n\r\n1\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+             filename=\"report.pdf\"\r\n{headers}\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(b"%PDF-1.7\r\n\0\xff");
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        body
+    }
+
+    fn assert_upload(parts: Vec<Part>, context: &str) {
+        let form = Form::from_parts(parts);
+        assert_eq!(
+            form.field("revision"),
+            Field::Text("1".to_owned()),
+            "{context}"
+        );
+        assert_eq!(
+            form.file("file").unwrap(),
+            ("report.pdf".to_owned(), b"%PDF-1.7\r\n\0\xff".to_vec()),
+            "{context}"
+        );
+    }
+
+    #[test]
+    fn multipart_requires_valid_content_type_and_header_lines() {
+        let long = "b".repeat(70);
+        for (content_type, boundary) in [
+            ("multipart/form-data; boundary=b", "b"),
+            ("MULTIPART/FORM-DATA; BOUNDARY=\"b\"", "b"),
+            (
+                "multipart/form-data; x=\"a;b\"; boundary=b; charset=UTF-8",
+                "b",
+            ),
+            ("multipart/form-data; boundary=\"a b:c?\"", "a b:c?"),
+            (&format!("multipart/form-data; boundary={long}"), &long),
+            ("multipart/form-data; boundary=\"\\b\"", "b"),
+        ] {
+            let parts = parse_multipart(content_type, &upload_body(boundary, "")).unwrap();
+            assert_upload(parts, content_type);
+        }
+
+        let too_long = "b".repeat(71);
+        for (content_type, boundary) in [
+            ("text/plain; boundary=b", "b"),
+            ("multipart/form-data", "b"),
+            ("multipart/form-data; boundary=", "b"),
+            ("multipart/form-data; boundary=\"\"", "b"),
+            ("multipart/form-data; boundary=b; boundary=b", "b"),
+            ("multipart/form-data; boundary=b; BOUNDARY=c", "b"),
+            ("multipart/form-data; boundary=\"b", "b"),
+            ("multipart/form-data; boundary=b\"", "b"),
+            ("multipart/form-data; boundary=\"b\"extra", "b"),
+            ("multipart/form-data; boundary=b; invalid", "b"),
+            ("multipart/form-data; boundary=b; x=1; X=2", "b"),
+            ("multipart/form-data; boundary=b; bad name=x", "b"),
+            ("multipart/form-data; boundary=b;", "b"),
+            (
+                &format!("multipart/form-data; boundary={too_long}"),
+                &too_long,
+            ),
+            ("multipart/form-data; boundary=\"é\"", "é"),
+            ("multipart/form-data; boundary=\"b \"", "b "),
+            ("multipart/form-data; boundary=\"\tb\"", "\tb"),
+            ("multipart/form-data; boundary=\"a\tb\"", "a\tb"),
+            ("multipart/form-data; boundary=\"a#b\"", "a#b"),
+            ("multipart/form-data; boundary=a:b", "a:b"),
+            ("multipart/form-data; boundary=b\r", "b"),
+            ("multipart/form-data; boundary=b\n", "b"),
+            ("multipart/form-data; boundary=b\0", "b"),
+            ("multipart/form-data; boundary=b\x7f", "b"),
+            ("multipart/form-data; x=\"a\rb\"; boundary=b", "b"),
+            ("multipart/form-data;\u{3000}boundary=b", "b"),
+            ("multipart/form-data; boundary=b;\u{a0}x=1", "b"),
+        ] {
+            assert_eq!(
+                parse_multipart(content_type, &upload_body(boundary, "")).unwrap_err(),
+                MalformedMultipart,
+                "{content_type:?}"
+            );
+        }
+        // The colon is accepted only inside a quoted boundary.
+        let parts = parse_multipart(
+            "multipart/form-data; boundary=\"a:b\"",
+            &upload_body("a:b", ""),
+        )
+        .unwrap();
+        assert_upload(parts, "quoted a:b");
+
+        let content_type = "multipart/form-data; boundary=b";
+        let headers = "Content-Type: application/pdf\r\nX-Extra: value\r\nX-Empty:\r\n";
+        assert_upload(
+            parse_multipart(content_type, &upload_body("b", headers)).unwrap(),
+            headers,
+        );
+        let mixed = b"--b\r\nCONTENT-disposition: form-data; name=\"revision\"\r\n\r\n1\r\n\
+--b\r\ncontent-DISPOSITION: form-data; name=\"file\"; filename=\"report.pdf\"\r\n\r\n\
+%PDF-1.7\r\n\0\xff\r\n--b--\r\n";
+        assert_upload(parse_multipart(content_type, mixed).unwrap(), "mixed case");
+        for line in [
+            "BadHeader\r\n",
+            ": value\r\n",
+            "Bad Name: value\r\n",
+            "X-Test : value\r\n",
+            " X-Test: value\r\n",
+            "X-Test: value\r\n\tcontinued\r\n",
+            "X-Test: value\nmore\r\n",
+            "X-Test: value\rmore\r\n",
+            "X-Test: a\0b\r\n",
+            "X-Test: a\x7fb\r\n",
+        ] {
+            assert_eq!(
+                parse_multipart(content_type, &upload_body("b", line)).unwrap_err(),
+                MalformedMultipart,
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multipart_accepts_many_distinct_parameters_and_rejects_duplicates() {
+        let parameters: String = (0..10_000).map(|index| format!("; x{index}=1")).collect();
+
+        let disposition = format!("form-data; name=\"file\"; filename=\"report.pdf\"{parameters}");
+        let body = |disposition: &str| {
+            let mut body =
+                format!("--b\r\nContent-Disposition: {disposition}\r\n\r\n").into_bytes();
+            body.extend_from_slice(b"%PDF-1.7\r\n\0\xff\r\n--b--\r\n");
+            body
+        };
+        let accepted = body(&disposition);
+        assert!(accepted.len() < 12 * 1024 * 1024);
+        let parts = parse_multipart("multipart/form-data; boundary=b", &accepted).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].name, "file");
+        assert_eq!(parts[0].filename.as_deref(), Some("report.pdf"));
+        assert_eq!(parts[0].bytes, b"%PDF-1.7\r\n\0\xff");
+        assert_eq!(
+            parse_multipart(
+                "multipart/form-data; boundary=b",
+                &body(&format!("{disposition}; X0=2"))
+            )
+            .unwrap_err(),
+            MalformedMultipart
+        );
+
+        let content_type = format!("multipart/form-data; boundary=b{parameters}");
+        let simple = body("form-data; name=\"file\"; filename=\"report.pdf\"");
+        let parts = parse_multipart(&content_type, &simple).unwrap();
+        assert_eq!(parts[0].bytes, b"%PDF-1.7\r\n\0\xff");
+        assert_eq!(
+            parse_multipart(&format!("{content_type}; X0=2"), &simple).unwrap_err(),
+            MalformedMultipart
+        );
     }
 
     #[test]

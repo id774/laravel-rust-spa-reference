@@ -175,6 +175,9 @@ pub fn validate_config(config: &laravel::config::Config) -> laravel::Result<Sett
         session_secure: config.session.secure,
         session_lifetime: *config.session.lifetime,
         session_same_site_lax: matches!(config.session.same_site, SameSite::Lax),
+        session_http_only: config.session.http_only,
+        session_path: config.session.path.clone(),
+        session_domain: config.session.domain.clone(),
         cache: config.cache.default.clone(),
         queue: config.queue.default.clone(),
         url: config.app.url.clone(),
@@ -196,6 +199,9 @@ struct Framework {
     session_secure: Option<bool>,
     session_lifetime: Duration,
     session_same_site_lax: bool,
+    session_http_only: bool,
+    session_path: String,
+    session_domain: Option<String>,
     cache: String,
     queue: String,
     url: String,
@@ -260,6 +266,15 @@ fn check_framework(
     }
     if !framework.session_same_site_lax {
         problems.push("SESSION_SAME_SITE must be lax.".to_owned());
+    }
+    if !framework.session_http_only {
+        problems.push("SESSION_HTTP_ONLY must be enabled.".to_owned());
+    }
+    if framework.session_path != "/" {
+        problems.push("SESSION_PATH must be `/`.".to_owned());
+    }
+    if framework.session_domain.is_some() {
+        problems.push("SESSION_DOMAIN must be unset.".to_owned());
     }
     if framework.cache != "database" {
         problems.push("CACHE_STORE must be `database`.".to_owned());
@@ -620,6 +635,9 @@ mod tests {
             session_secure: Some(!demo),
             session_lifetime: Duration::from_mins(120),
             session_same_site_lax: true,
+            session_http_only: true,
+            session_path: "/".to_owned(),
+            session_domain: None,
             cache: "database".to_owned(),
             queue: "database".to_owned(),
             url: if demo {
@@ -712,7 +730,7 @@ mod tests {
     #[test]
     fn fixed_environment_and_session_settings_are_required() {
         type Change = fn(&mut Framework);
-        let cases: [(&str, Change); 4] = [
+        let cases: [(&str, Change); 7] = [
             ("APP_ENV must be production.", |settings| {
                 settings.production = false;
             }),
@@ -724,6 +742,15 @@ mod tests {
             }),
             ("SESSION_SAME_SITE must be lax.", |settings| {
                 settings.session_same_site_lax = false;
+            }),
+            ("SESSION_HTTP_ONLY must be enabled.", |settings| {
+                settings.session_http_only = false;
+            }),
+            ("SESSION_PATH must be `/`.", |settings| {
+                settings.session_path = "/login".to_owned();
+            }),
+            ("SESSION_DOMAIN must be unset.", |settings| {
+                settings.session_domain = Some("example.test".to_owned());
             }),
         ];
         for mode in ["deployment", "demo"] {
@@ -745,6 +772,17 @@ mod tests {
                     .to_string();
                 assert!(error.contains(diagnostic), "{mode}: {diagnostic}");
             }
+
+            // An explicitly empty domain is still an explicit domain.
+            let mut settings = framework(&reference);
+            settings.session_domain = Some(String::new());
+            let error = validate(&reference, &settings, Path::new("/app/public"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("SESSION_DOMAIN must be unset."),
+                "{mode}: empty domain"
+            );
         }
 
         let mut demo = reference("demo");

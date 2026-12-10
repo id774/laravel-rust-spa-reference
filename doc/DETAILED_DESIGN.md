@@ -666,12 +666,19 @@ non-text, invalid, or inconsistent original names as file field errors. Store
 the original name without trimming or percent decoding. Direct HTTP uploads
 that omit the field retain the parsed filename parameter as their display name.
 
-Require exactly one Content-Disposition header per multipart part. Reject
-missing or repeated disposition headers, malformed parameter syntax, repeated
-parameter names without regard to ASCII case, and unterminated quoted strings
-or quoted pairs. Preserve valid quoted names and their literal percent signs.
-These parsing failures follow the existing upload validation response before
-any storage work begins.
+Require exactly one valid boundary parameter in the multipart Content-Type.
+The boundary contains 1 to 70 ASCII characters from the MIME boundary character
+set and must not end with a space. Reject malformed or repeated Content-Type
+parameters. Each part header line must have a valid field name and a colon.
+Reject folded headers and ASCII control characters in header values other than
+a horizontal tab. Require exactly one Content-Disposition header per part.
+Reject missing or repeated disposition headers, malformed parameter syntax,
+repeated parameter names without regard to ASCII case, and unterminated quoted
+strings or quoted pairs. Ignore well-formed unknown parameters and headers.
+Preserve valid quoted names and their literal percent signs. Malformed multipart
+metadata rejected by the framework returns HTTP 400. Parsing failures detected
+by the application follow the existing upload field validation response with
+HTTP 303. Neither rejection path starts storage work or changes business data.
 
 The original name is the display filename and is at most 255 Unicode scalar
 values. Reject an empty name, `.` or `..`, NUL, control characters, and path
@@ -942,6 +949,7 @@ configuration variable is supported in Laravel Rust.
 | `REFERENCE_MIGRATION_DATABASE_URL` | Required by the deployment Compose definition for the explicit migration service only. Supplies that service's `DATABASE_URL` |
 | `SESSION_DRIVER`, `SESSION_LIFETIME`, `SESSION_ENCRYPT` | `database`, `120`, `true` |
 | `SESSION_SECURE_COOKIE`, `SESSION_SAME_SITE` | Secure enabled in deployment, disabled only for loopback demo, `lax` in both |
+| `SESSION_HTTP_ONLY`, `SESSION_PATH`, `SESSION_DOMAIN` | `true`, `/`, unset in both modes. The framework defaults satisfy these requirements |
 | `CACHE_STORE`, `QUEUE_CONNECTION` | `database` for both. Use the framework database cache and default database queue |
 | `REFERENCE_PRIVATE_STORAGE_ROOT` | Absolute persistent private filesystem directory, not within the public asset root |
 | `REFERENCE_MAIL_CAPTURE_ROOT` | Required in demo only, separate private directory |
@@ -951,13 +959,22 @@ configuration variable is supported in Laravel Rust.
 | `REFERENCE_SMTP_USERNAME`, `REFERENCE_SMTP_PASSWORD` | Optional pair in deployment, never present in demo |
 | `REFERENCE_REMINDER_AFTER_SECONDS` | Positive integer, default 86400 in deployment and 60 in demo |
 
+Before probing private storage, resolve the public asset root and the private
+storage roots, including symbolic links in existing path components. A directory
+that has not been created yet is checked against the resolved path of its
+existing ancestor. Reject a private root at or below the public root, and reject
+identical or nested attachment and capture roots in demo mode. An unresolved
+path fails the readiness check. The operator must keep storage separate when
+configuring mounts and must not redirect private storage into public assets
+while the application is running.
+
 The supplied demo composition uses `http://127.0.0.1:8000`. Direct demo
 processes, including isolated integration tests, may use another valid port
 on the same IPv4 loopback address. Require a canonical HTTP origin with no
 credentials, path, trailing slash, query, or fragment. Reject port zero.
 Validate the effective environment, debug setting, session lifetime, cookie
-security, and SameSite policy in both modes at startup and in
-`reference:check`.
+security, HttpOnly attribute, cookie path, absence of an explicit cookie domain,
+and SameSite policy in both modes at startup and in `reference:check`.
 
 Read `REFERENCE_TRUSTED_PROXIES` once through typed application configuration.
 In deployment, split the value at commas, trim surrounding whitespace from each

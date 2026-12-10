@@ -30,7 +30,8 @@ use std::time::Duration;
 use serde_json::json;
 use support::smtp::{SmtpServer, Tls};
 use support::{
-    Body, Instance, Mode, PASSWORD, Part, create_request, detail, mutate, pdf, sign_in, signed_in,
+    Body, Directory, Instance, Mode, PASSWORD, Part, create_request, detail, mutate, pdf, sign_in,
+    signed_in,
 };
 
 const REQUESTER: &str = "requester@reference.test";
@@ -770,4 +771,223 @@ async fn sessions_requests_and_attachments_survive_a_restart() {
     let rerun = instance.run_ok(&["migrate", "--force"]).await;
     assert!(rerun.contains("No pending migrations"), "{rerun}");
     web.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_cookie_attributes_are_required() {
+    let deployment = Instance::deployment("192.0.2.10").await;
+    let demo = Instance::demo().await;
+
+    for (mut instance, email, password) in [
+        (deployment, REQUESTER, PASSWORD),
+        (demo, "requester@example.test", support::DEMO_PASSWORD),
+    ] {
+        for name in ["SESSION_HTTP_ONLY", "SESSION_PATH", "SESSION_DOMAIN"] {
+            assert!(!instance.env.contains_key(name), "{name} is preset");
+        }
+        // The framework defaults and their explicit equivalents are accepted.
+        instance.run_ok(&["reference:check"]).await;
+        instance.set("SESSION_HTTP_ONLY", "true");
+        instance.set("SESSION_PATH", "/");
+        instance.run_ok(&["reference:check"]).await;
+        instance.unset("SESSION_HTTP_ONLY");
+        instance.unset("SESSION_PATH");
+
+        let key = instance.env["APP_KEY"].clone();
+        for (name, value, diagnostic) in [
+            (
+                "SESSION_HTTP_ONLY",
+                "false",
+                "SESSION_HTTP_ONLY must be enabled.",
+            ),
+            ("SESSION_PATH", "/login", "SESSION_PATH must be `/`."),
+            (
+                "SESSION_DOMAIN",
+                "example.test",
+                "SESSION_DOMAIN must be unset.",
+            ),
+        ] {
+            instance.set(name, value);
+            let port = instance.port.to_string();
+            for args in [
+                &["reference:check"][..],
+                &["serve", "--host", "127.0.0.1", "--port", &port],
+                &["queue:work"],
+                &["schedule:work"],
+            ] {
+                let text = refused(&instance.run(args).await, diagnostic);
+                assert!(!text.contains(&key), "the application key leaked");
+                assert!(!text.contains("example.test"), "the value was echoed");
+            }
+            instance.unset(name);
+        }
+
+        // The issued session cookie carries the required attributes.
+        instance.run_ok(&["reference:check"]).await;
+        let web = instance.web().await;
+        let mut client = instance.client(&web);
+        let response = sign_in(&mut client, email, password).await;
+        response.assert_status(303);
+        let prefix = format!("{}=", support::SESSION_COOKIE);
+        let cookies: Vec<&str> = response
+            .headers
+            .iter()
+            .filter(|(name, value)| {
+                name.eq_ignore_ascii_case("set-cookie") && value.starts_with(&prefix)
+            })
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(cookies.len(), 1, "{:?}", response.headers);
+        let attributes: Vec<String> = cookies[0]
+            .split(';')
+            .skip(1)
+            .map(|attribute| attribute.trim().to_ascii_lowercase())
+            .collect();
+        let has = |expected: &str| attributes.iter().any(|attribute| attribute == expected);
+        assert!(has("httponly"), "{}", cookies[0]);
+        assert!(has("path=/"), "{}", cookies[0]);
+        assert!(has("samesite=lax"), "{}", cookies[0]);
+        assert!(
+            !attributes
+                .iter()
+                .any(|attribute| attribute.starts_with("domain")),
+            "{}",
+            cookies[0]
+        );
+        assert_eq!(
+            has("secure"),
+            instance.mode == Mode::Deployment,
+            "{}",
+            cookies[0]
+        );
+        web.stop().await;
+    }
+}
+
+/// A disposable application base path whose public directory belongs to the
+/// test, with the repository's assets and resources linked into it.
+fn base_fixture() -> Directory {
+    let base = Directory::create("base");
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(base.path.join("public")).unwrap();
+    std::fs::create_dir_all(base.path.join("storage")).unwrap();
+    std::os::unix::fs::symlink(
+        repository.join("public/build"),
+        base.path.join("public/build"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(repository.join("resources"), base.path.join("resources")).unwrap();
+    base
+}
+
+/// The readiness probe files below a directory, without following links.
+fn probe_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            let file_type = entry.file_type().unwrap();
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".readiness-")
+            {
+                found.push(entry.path());
+            } else if file_type.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+/// Point a symbolic link at a new target, replacing the previous link.
+fn relink(link: &std::path::Path, target: &std::path::Path) {
+    let _ = std::fs::remove_file(link);
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn readiness_rejects_aliased_private_storage_roots() {
+    let inside_public =
+        "REFERENCE_PRIVATE_STORAGE_ROOT must not be inside the public asset directory.";
+    let capture_public =
+        "REFERENCE_MAIL_CAPTURE_ROOT must not be inside the public asset directory.";
+    let overlapping = "REFERENCE_MAIL_CAPTURE_ROOT must be separate from the attachment storage.";
+
+    for mut instance in [
+        Instance::deployment("192.0.2.10").await,
+        Instance::demo().await,
+    ] {
+        let base = base_fixture();
+        let public = base.path.join("public");
+        let links = Directory::create("links");
+        let separate = Directory::create("separate");
+        instance.set("APP_BASE_PATH", base.path.to_str().unwrap());
+        let private_link = links.path.join("private-link");
+        relink(&private_link, &separate.path);
+        let path = |path: &std::path::Path| path.to_str().unwrap().to_owned();
+        instance.set("REFERENCE_PRIVATE_STORAGE_ROOT", &path(&private_link));
+        instance.run_ok(&["reference:check"]).await;
+
+        // A private root that resolves into the public directory, directly or
+        // through a directory that doesn't exist yet, stops every role.
+        relink(&private_link, &public);
+        assert_all_roles_refuse(&instance, inside_public).await;
+        let missing = private_link.join("missing/child");
+        instance.set("REFERENCE_PRIVATE_STORAGE_ROOT", &path(&missing));
+        assert_all_roles_refuse(&instance, inside_public).await;
+        assert!(!public.join("missing").exists());
+        assert_eq!(probe_files(&public), Vec::<std::path::PathBuf>::new());
+        relink(&private_link, &separate.path);
+        instance.set("REFERENCE_PRIVATE_STORAGE_ROOT", &path(&private_link));
+
+        if instance.mode == Mode::Demo {
+            let capture = instance.capture.path.clone();
+            let capture_link = links.path.join("capture-link");
+            for (target, diagnostic) in [
+                (public.clone(), capture_public),
+                (separate.path.clone(), overlapping),
+            ] {
+                relink(&capture_link, &target);
+                instance.set("REFERENCE_MAIL_CAPTURE_ROOT", &path(&capture_link));
+                assert_all_roles_refuse(&instance, diagnostic).await;
+                assert_eq!(probe_files(&target), Vec::<std::path::PathBuf>::new());
+            }
+            instance.set("REFERENCE_MAIL_CAPTURE_ROOT", &path(&capture));
+
+            // A private root that resolves below the capture root.
+            relink(&capture_link, &capture);
+            let nested = capture_link.join("missing");
+            instance.set("REFERENCE_PRIVATE_STORAGE_ROOT", &path(&nested));
+            assert_all_roles_refuse(&instance, overlapping).await;
+            assert!(!capture.join("missing").exists());
+            assert_eq!(probe_files(&capture), Vec::<std::path::PathBuf>::new());
+            instance.set("REFERENCE_PRIVATE_STORAGE_ROOT", &path(&private_link));
+        }
+        assert_eq!(probe_files(&public), Vec::<std::path::PathBuf>::new());
+
+        // Separate storage is accepted through a link and as a directory that
+        // readiness creates.
+        instance.run_ok(&["reference:check"]).await;
+        let created = separate.path.join("created/private");
+        instance.set("REFERENCE_PRIVATE_STORAGE_ROOT", &path(&created));
+        instance.run_ok(&["reference:check"]).await;
+        assert!(created.is_dir());
+        instance.set("REFERENCE_PRIVATE_STORAGE_ROOT", &path(&private_link));
+
+        // The health route resolves the paths on every call.
+        let web = instance.web().await;
+        let mut client = instance.client(&web);
+        client.get("/up").await.assert_status(200);
+        relink(&private_link, &public);
+        let response = client.get("/up").await;
+        response.assert_status(503);
+        assert_eq!(response.json(), json!({"status": "unavailable"}));
+        assert_eq!(probe_files(&public), Vec::<std::path::PathBuf>::new());
+        relink(&private_link, &separate.path);
+        client.get("/up").await.assert_status(200);
+        web.stop().await;
+    }
 }
