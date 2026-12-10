@@ -163,8 +163,15 @@ pub(crate) fn require_owner(user: &User, record: &RequestRecord) -> laravel::Res
 pub async fn show(Params(id): Params<String>, request: Request) -> laravel::Result<Response> {
     let user = signed_in!(request);
     let id = path_id(&id)?;
-    let record = readable(&user, id).await?;
-    let attachments = attachments::list(id).await?;
+    let (record, attachments) = laravel::db::transaction(async |tx| {
+        tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .statement()
+            .await?;
+        let record = readable(&user, id).await?;
+        let attachments = attachments::list(id).await?;
+        Ok((record, attachments))
+    })
+    .await?;
 
     Ok(inertia::render(
         "Requests/Show",
@@ -181,9 +188,20 @@ pub async fn edit(Params(id): Params<String>, request: Request) -> laravel::Resu
     let user = signed_in!(request);
     require_role(&user, Role::Requester)?;
     let id = path_id(&id)?;
-    let record = readable(&user, id).await?;
-    require_owner(&user, &record)?;
-    if record.status != Status::Draft {
+    let (record, attachments) = laravel::db::transaction(async |tx| {
+        tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .statement()
+            .await?;
+        let record = readable(&user, id).await?;
+        require_owner(&user, &record)?;
+        if record.status != Status::Draft {
+            return Ok((record, None));
+        }
+        let attachments = attachments::list(id).await?;
+        Ok((record, Some(attachments)))
+    })
+    .await?;
+    let Some(attachments) = attachments else {
         super::flash(
             &request,
             FeedbackKind::Conflict,
@@ -193,8 +211,7 @@ pub async fn edit(Params(id): Params<String>, request: Request) -> laravel::Resu
         return Ok(Redirect::to(detail_url(id))
             .status(StatusCode::FOUND)
             .into_response());
-    }
-    let attachments = attachments::list(id).await?;
+    };
 
     Ok(inertia::render(
         "Requests/Edit",

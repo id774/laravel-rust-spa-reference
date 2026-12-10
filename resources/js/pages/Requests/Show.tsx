@@ -240,7 +240,11 @@ function UploadForm({ request }: { request: RequestDetail }) {
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    form.transform((data) => ({ ...data, revision: request.revision }));
+    form.transform((data) => ({
+      ...data,
+      revision: request.revision,
+      ...(data.file === null ? {} : { originalName: data.file.name }),
+    }));
     form.post(`/requests/${request.id}/attachments`, {
       forceFormData: true,
       onFinish: clearFile,

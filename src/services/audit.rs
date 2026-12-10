@@ -125,36 +125,44 @@ pub async fn request_exists(request_id: i64) -> laravel::Result<bool> {
 ///
 /// Fails when the database can't be read.
 pub async fn list(request_id: Option<i64>, page: i64) -> laravel::Result<Listing<AuditRecord>> {
-    let total = db::query!(
-        "SELECT count(*) FROM audit_records
-         WHERE ({request_id}::bigint IS NULL OR request_id = {request_id}::bigint)"
-    )
-    .scalar::<i64>()
-    .await?
-    .unwrap_or(0);
+    db::transaction(async |tx| {
+        tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .statement()
+            .await?;
+        let total = db::query!(
+            tx,
+            "SELECT count(*) FROM audit_records
+             WHERE ({request_id}::bigint IS NULL OR request_id = {request_id}::bigint)"
+        )
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
 
-    let last = last_page(total);
-    if page > last {
-        return Ok(Listing::BeyondLastPage(last));
-    }
-    let offset = (page - 1) * PER_PAGE;
+        let last = last_page(total);
+        if page > last {
+            return Ok(Listing::BeyondLastPage(last));
+        }
+        let offset = (page - 1) * PER_PAGE;
 
-    let items = db::query!(
-        "SELECT a.id, a.request_id, a.actor_id, u.name AS actor_name, a.operation, a.occurred_at,
-                a.revision, a.from_status, a.to_status, a.changes
-         FROM audit_records a
-         JOIN users u ON u.id = a.actor_id
-         WHERE ({request_id}::bigint IS NULL OR a.request_id = {request_id}::bigint)
-         ORDER BY a.occurred_at DESC, a.id DESC
-         LIMIT {PER_PAGE} OFFSET {offset}"
-    )
-    .select_as::<AuditRecord>()
-    .await?;
+        let items = db::query!(
+            tx,
+            "SELECT a.id, a.request_id, a.actor_id, u.name AS actor_name, a.operation, a.occurred_at,
+                    a.revision, a.from_status, a.to_status, a.changes
+             FROM audit_records a
+             JOIN users u ON u.id = a.actor_id
+             WHERE ({request_id}::bigint IS NULL OR a.request_id = {request_id}::bigint)
+             ORDER BY a.occurred_at DESC, a.id DESC
+             LIMIT {PER_PAGE} OFFSET {offset}"
+        )
+        .select_as::<AuditRecord>()
+        .await?;
 
-    Ok(Listing::Page(ListPage {
-        items,
-        page,
-        total,
-        last_page: last,
-    }))
+        Ok(Listing::Page(ListPage {
+            items,
+            page,
+            total,
+            last_page: last,
+        }))
+    })
+    .await
 }

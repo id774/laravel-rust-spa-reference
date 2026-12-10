@@ -203,6 +203,26 @@ impl Form {
             None => Err("Select a file to upload."),
         }
     }
+
+    /// Read a file and its optional original browser filename.
+    /// # Errors
+    /// Returns a field error when the original name is invalid or inconsistent.
+    pub(crate) fn attachment_file(&self) -> Result<(String, Vec<u8>), &'static str> {
+        let (name, bytes) = self.file("file")?;
+        match self.field("originalName") {
+            Field::Missing => Ok((name, bytes)),
+            Field::Text(original) => {
+                crate::services::attachments::validate_name(&original)?;
+                if original.replace('"', "%22") != name {
+                    return Err("The original file name does not match the uploaded file.");
+                }
+                Ok((original, bytes))
+            }
+            Field::Repeated | Field::NotText => {
+                Err("The original file name must be supplied once as text.")
+            }
+        }
+    }
 }
 
 /// The entries of a JSON object, in order and with repeated keys kept.
@@ -286,13 +306,15 @@ fn parse_part(part: &[u8]) -> Result<Part, MalformedMultipart> {
     let headers = std::str::from_utf8(&part[..split]).map_err(|_| MalformedMultipart)?;
     let bytes = part[split + 4..].to_vec();
 
-    let disposition = headers
+    let mut dispositions = headers
         .split("\r\n")
         .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-disposition"))
-        .map(|(_, value)| value.trim())
-        .ok_or(MalformedMultipart)?;
-    let mut segments = split_parameters(disposition).into_iter();
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("content-disposition"))
+        .map(|(_, value)| value.trim());
+    let (Some(disposition), None) = (dispositions.next(), dispositions.next()) else {
+        return Err(MalformedMultipart);
+    };
+    let mut segments = split_parameters(disposition)?.into_iter();
     if !segments
         .next()
         .is_some_and(|kind| kind.eq_ignore_ascii_case("form-data"))
@@ -300,18 +322,26 @@ fn parse_part(part: &[u8]) -> Result<Part, MalformedMultipart> {
         return Err(MalformedMultipart);
     }
 
+    let mut keys = Vec::new();
     let mut name = None;
     let mut filename = None;
     for segment in segments {
-        let Some((key, value)) = segment.split_once('=') else {
-            continue;
-        };
+        let (key, value) = segment.split_once('=').ok_or(MalformedMultipart)?;
+        let key = key.trim();
+        if !is_token(key) {
+            return Err(MalformedMultipart);
+        }
+        let key = key.to_ascii_lowercase();
+        if keys.contains(&key) {
+            return Err(MalformedMultipart);
+        }
         let value = unquote(value.trim())?;
-        match key.trim().to_ascii_lowercase().as_str() {
+        match key.as_str() {
             "name" => name = Some(value),
             "filename" => filename = Some(value),
             _ => {}
         }
+        keys.push(key);
     }
 
     Ok(Part {
@@ -322,7 +352,7 @@ fn parse_part(part: &[u8]) -> Result<Part, MalformedMultipart> {
 }
 
 /// Split header parameters at semicolons outside quoted strings.
-fn split_parameters(value: &str) -> Vec<String> {
+fn split_parameters(value: &str) -> Result<Vec<String>, MalformedMultipart> {
     let mut segments = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
@@ -346,25 +376,42 @@ fn split_parameters(value: &str) -> Vec<String> {
             _ => current.push(character),
         }
     }
+    if quoted || escaped {
+        return Err(MalformedMultipart);
+    }
     segments.push(current.trim().to_owned());
-    segments
+    Ok(segments)
+}
+
+/// Whether a value is a nonempty ASCII MIME token.
+fn is_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?=".contains(&byte))
 }
 
 fn unquote(value: &str) -> Result<String, MalformedMultipart> {
-    let Some(inner) = value
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-    else {
-        return Ok(value.to_owned());
+    let Some(quoted) = value.strip_prefix('"') else {
+        return if is_token(value) {
+            Ok(value.to_owned())
+        } else {
+            Err(MalformedMultipart)
+        };
     };
+    let inner = quoted.strip_suffix('"').ok_or(MalformedMultipart)?;
     let mut text = String::with_capacity(inner.len());
     let mut characters = inner.chars();
     while let Some(character) = characters.next() {
-        if character == '\\' {
-            text.push(characters.next().ok_or(MalformedMultipart)?);
-        } else {
-            text.push(character);
+        let character = match character {
+            '\\' => characters.next().ok_or(MalformedMultipart)?,
+            '"' => return Err(MalformedMultipart),
+            other => other,
+        };
+        if matches!(character, '\r' | '\n' | '\0') {
+            return Err(MalformedMultipart);
         }
+        text.push(character);
     }
     Ok(text)
 }
@@ -515,7 +562,8 @@ impl Query {
     ///
     /// # Errors
     ///
-    /// Fails when the filter is repeated or longer than 120 characters.
+    /// Fails when the filter is repeated, contains a null character, or exceeds
+    /// 120 Unicode scalar values after trimming.
     pub fn q(&self) -> Result<String, InvalidQuery> {
         let q = self.single("q")?.unwrap_or_default().trim().to_owned();
         if q.chars().count() > 120 || q.contains('\0') {
@@ -680,6 +728,84 @@ Content-Disposition: form-data; name=\"file\"; filename=\"a.pdf\"\r\n\r\n%PDF-1\
             assert_eq!(
                 parse_multipart(content_type, &body(closing)).unwrap_err(),
                 MalformedMultipart
+            );
+        }
+    }
+
+    #[test]
+    fn multipart_rejects_ambiguous_disposition_parameters() {
+        let content_type = "multipart/form-data; boundary=b";
+        let body = |headers: &str| {
+            let mut body = format!(
+                "--b\r\nContent-Disposition: form-data; name=\"revision\"\r\n\r\n4\r\n\
+                 --b\r\n{headers}Content-Type: application/pdf\r\n\r\n"
+            )
+            .into_bytes();
+            body.extend_from_slice(b"%PDF-1.7\r\n\0\xff");
+            body.extend_from_slice(b"\r\n--b--\r\n");
+            body
+        };
+        let disposition = |value: &str| format!("Content-Disposition: {value}\r\n");
+
+        let valid = r#"form-data; name="file"; filename="report.pdf""#;
+        let mut malformed: Vec<String> = [
+            r#"form-data; name="file"; name="other"; filename="report.pdf""#,
+            r#"form-data; name="file"; NAME="file"; filename="report.pdf""#,
+            r#"form-data; name="file"; filename="first.pdf"; FILENAME="second.pdf""#,
+            r#"form-data; name="file"; filename="first.pdf"; filename="first.pdf""#,
+            r#"form-data; name="file"; filename="report.pdf"#,
+            r#"form-data; name="file"; filename="report.pdf"extra"#,
+            r#"form-data; name="file"; filename="report.pdf"; bad"#,
+            r#"form-data; name="file"; filename=report file.pdf"#,
+            r#"form-data; name="file"; filename="report.pdf"; x=1; X=2"#,
+            r#"form-data; name="file"; filename="report.pdf\"#,
+            r#"form-data; name="file"; filename="report.pdf\\\"#,
+            r#"form-data; filename="report.pdf""#,
+        ]
+        .iter()
+        .map(|value| disposition(value))
+        .collect();
+        malformed.push(disposition(valid) + &disposition(valid));
+        malformed.push(
+            disposition(valid) + &disposition(r#"form-data; name="file"; filename="other.pdf""#),
+        );
+        malformed.push(disposition(valid) + &format!("CONTENT-DISPOSITION: {valid}\r\n"));
+        malformed.push(String::new());
+        for headers in &malformed {
+            assert_eq!(
+                parse_multipart(content_type, &body(headers)).unwrap_err(),
+                MalformedMultipart,
+                "{headers:?}"
+            );
+        }
+
+        for (value, expected) in [
+            (
+                r#"form-data; name="file"; filename="a \"b\"; c.pdf""#,
+                "a \"b\"; c.pdf",
+            ),
+            (r#"form-data; name="file"; filename="R\\é.pdf""#, "R\\é.pdf"),
+            (
+                r#"form-data; name="file"; filename="Résumé.pdf""#,
+                "Résumé.pdf",
+            ),
+            ("form-data; name=file; filename=report.pdf", "report.pdf"),
+            (
+                r#"form-data; name="file"; filename="report.pdf"; creation-date="x""#,
+                "report.pdf",
+            ),
+            (
+                r#"FORM-DATA; Name="file"; FileName="report%222026%22.pdf""#,
+                "report%222026%22.pdf",
+            ),
+        ] {
+            let parts = parse_multipart(content_type, &body(&disposition(value))).unwrap();
+            let form = Form::from_parts(parts);
+            assert_eq!(form.field("revision"), Field::Text("4".to_owned()));
+            assert_eq!(
+                form.file("file").unwrap(),
+                (expected.to_owned(), b"%PDF-1.7\r\n\0\xff".to_vec()),
+                "{value}"
             );
         }
     }

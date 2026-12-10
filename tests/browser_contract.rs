@@ -698,6 +698,397 @@ async fn business_records(instance: &Instance) -> String {
         .unwrap()
 }
 
+/// The advisory lock key that holds list reads in the snapshot test.
+const SNAPSHOT_GATE: i64 = 720_261_210;
+
+/// Run a list GET while a test-only view holds its count query, commit a
+/// collection change during the wait, and return the held response.
+async fn read_across_a_change(
+    instance: &Instance,
+    client: &mut support::HttpClient,
+    table: &str,
+    path: &str,
+    change: &str,
+) -> Response {
+    instance
+        .db
+        .execute(&format!(
+            "ALTER TABLE {table} RENAME TO snapshot_source;
+             CREATE FUNCTION snapshot_test_gate() RETURNS boolean
+                 LANGUAGE plpgsql VOLATILE AS $$
+             BEGIN
+                 PERFORM pg_advisory_xact_lock({SNAPSHOT_GATE});
+                 RETURN true;
+             END;
+             $$;
+             CREATE VIEW {table} AS SELECT * FROM snapshot_source WHERE snapshot_test_gate();"
+        ))
+        .await;
+    let holder = instance.db.connection().await;
+    holder
+        .batch_execute(&format!("SELECT pg_advisory_lock({SNAPSHOT_GATE})"))
+        .await
+        .unwrap();
+
+    let (response, ()) = tokio::join!(client.visit("GET", path, Body::Empty), async {
+        let waiting = eventually(Duration::from_secs(10), || async {
+            instance
+                .db
+                .count(&format!(
+                    "SELECT count(*) FROM pg_locks l
+                     JOIN pg_stat_activity a ON a.pid = l.pid
+                     WHERE l.locktype = 'advisory' AND NOT l.granted
+                       AND l.objid = {SNAPSHOT_GATE}
+                       AND a.wait_event_type = 'Lock'
+                       AND a.query ILIKE 'SELECT count(*)%'"
+                ))
+                .await
+                == 1
+        })
+        .await;
+        // Commit the change and release the gate even when the wait failed,
+        // so that the held request finishes.
+        holder.batch_execute(change).await.unwrap();
+        holder
+            .batch_execute(&format!("SELECT pg_advisory_unlock({SNAPSHOT_GATE})"))
+            .await
+            .unwrap();
+        assert!(waiting, "the count query did not wait at the gate");
+    });
+    drop(holder);
+    instance
+        .db
+        .execute(&format!(
+            "DROP VIEW {table};
+             DROP FUNCTION snapshot_test_gate();
+             ALTER TABLE snapshot_source RENAME TO {table};"
+        ))
+        .await;
+    response
+}
+
+/// The IDs and one string field of the listed records.
+fn listed(page: &Value, list: &str, field: &str) -> Vec<(String, String)> {
+    page["props"][list]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["id"].as_str().unwrap().to_owned(),
+                item[field].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_totals_and_rows_use_one_snapshot() {
+    let one = json!({"page": 1, "perPage": 20, "total": 1, "lastPage": 1});
+    let none = json!({"page": 1, "perPage": 20, "total": 0, "lastPage": 1});
+
+    // The request list keeps the title it counted.
+    {
+        let instance = deployment().await;
+        let web = instance.web().await;
+        let mut requester = signed_in(&instance, &web, REQUESTER).await;
+        let id = create_request(&mut requester, "Snapshot original", "Body").await;
+        let before = business_records(&instance).await;
+        let response = read_across_a_change(
+            &instance,
+            &mut requester,
+            "requests",
+            "/requests?q=Snapshot",
+            &format!(
+                "UPDATE snapshot_source
+                 SET title = 'Changed title', revision = revision + 1,
+                     updated_at = statement_timestamp()
+                 WHERE id = {id}"
+            ),
+        )
+        .await;
+        response.assert_status(200);
+        let page = response.page();
+        assert_eq!(page["props"]["pagination"], one, "{page}");
+        assert_eq!(
+            listed(&page, "requests", "title"),
+            vec![(id.to_string(), "Snapshot original".to_owned())]
+        );
+        let changed = business_records(&instance).await;
+        assert_ne!(changed, before);
+        let page = requester
+            .visit("GET", "/requests?q=Snapshot", Body::Empty)
+            .await
+            .page();
+        assert_eq!(page["props"]["pagination"], none, "{page}");
+        assert_eq!(page["props"]["requests"], json!([]));
+        assert_eq!(business_records(&instance).await, changed);
+        web.stop().await;
+    }
+
+    // The approval queue keeps the submitted request it counted.
+    {
+        let instance = deployment().await;
+        let web = instance.web().await;
+        let mut requester = signed_in(&instance, &web, REQUESTER).await;
+        let mut approver = signed_in(&instance, &web, APPROVER).await;
+        let approver_id = instance.user_id(APPROVER).await;
+        let id = create_request(&mut requester, "Snapshot queued", "Body").await;
+        mutate(
+            &mut requester,
+            "POST",
+            &format!("/requests/{id}/submit"),
+            json!({"revision": "1"}),
+        )
+        .await
+        .assert_status(303);
+        let response = read_across_a_change(
+            &instance,
+            &mut approver,
+            "requests",
+            "/approvals?q=Snapshot",
+            &format!(
+                "UPDATE snapshot_source
+                 SET status = 'APPROVED', decided_by = {approver_id},
+                     decided_at = statement_timestamp(), updated_at = statement_timestamp(),
+                     revision = revision + 1
+                 WHERE id = {id}"
+            ),
+        )
+        .await;
+        response.assert_status(200);
+        let page = response.page();
+        assert_eq!(page["props"]["pagination"], one, "{page}");
+        assert_eq!(
+            listed(&page, "requests", "status"),
+            vec![(id.to_string(), "SUBMITTED".to_owned())]
+        );
+        let changed = business_records(&instance).await;
+        let page = approver
+            .visit("GET", "/approvals?q=Snapshot", Body::Empty)
+            .await
+            .page();
+        assert_eq!(page["props"]["pagination"], none, "{page}");
+        assert_eq!(page["props"]["requests"], json!([]));
+        assert_eq!(business_records(&instance).await, changed);
+        web.stop().await;
+    }
+
+    // The audit list keeps the history it counted.
+    {
+        let instance = deployment().await;
+        let web = instance.web().await;
+        let mut requester = signed_in(&instance, &web, REQUESTER).await;
+        let mut administrator = signed_in(&instance, &web, ADMINISTRATOR).await;
+        let owner = instance.user_id(REQUESTER).await;
+        let id = create_request(&mut requester, "Snapshot audited", "Body").await;
+        let path = format!("/admin/audit?requestId={id}");
+        let response = read_across_a_change(
+            &instance,
+            &mut administrator,
+            "audit_records",
+            &path,
+            &format!(
+                "UPDATE requests
+                 SET title = 'Snapshot audited again', revision = 2,
+                     updated_at = statement_timestamp()
+                 WHERE id = {id};
+                 INSERT INTO snapshot_source
+                     (request_id, actor_id, operation, occurred_at, revision,
+                      from_status, to_status, changes)
+                 VALUES ({id}, {owner}, 'DRAFT_UPDATED', statement_timestamp(), 2,
+                         'DRAFT', 'DRAFT',
+                         jsonb_build_object(
+                             'before', jsonb_build_object(
+                                 'title', 'Snapshot audited', 'description', 'Body'),
+                             'after', jsonb_build_object(
+                                 'title', 'Snapshot audited again', 'description', 'Body')))"
+            ),
+        )
+        .await;
+        response.assert_status(200);
+        let page = response.page();
+        assert_eq!(page["props"]["pagination"], one, "{page}");
+        assert_eq!(
+            listed(&page, "entries", "revision")
+                .into_iter()
+                .map(|(_, revision)| revision)
+                .collect::<Vec<_>>(),
+            vec!["1"]
+        );
+        let changed = business_records(&instance).await;
+        let page = administrator.visit("GET", &path, Body::Empty).await.page();
+        assert_eq!(
+            page["props"]["pagination"],
+            json!({"page": 1, "perPage": 20, "total": 2, "lastPage": 1}),
+            "{page}"
+        );
+        assert_eq!(
+            listed(&page, "entries", "revision")
+                .into_iter()
+                .map(|(_, revision)| revision)
+                .collect::<Vec<_>>(),
+            vec!["2", "1"]
+        );
+        assert_eq!(business_records(&instance).await, changed);
+        web.stop().await;
+    }
+
+    // Empty collections, page sizes, order, and pages beyond the last one.
+    let instance = deployment().await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    let mut approver = signed_in(&instance, &web, APPROVER).await;
+    let mut administrator = signed_in(&instance, &web, ADMINISTRATOR).await;
+    const MAX: &str = "9223372036854775807";
+    let redirect = |response: Response, location: &str| {
+        response.assert_status(302);
+        assert_eq!(response.location(), location);
+    };
+    for (client, path, list) in [
+        (&mut requester, "/requests", "requests"),
+        (&mut approver, "/approvals", "requests"),
+        (&mut administrator, "/admin/audit", "entries"),
+    ] {
+        let page = client.visit("GET", path, Body::Empty).await.page();
+        assert_eq!(page["props"]["pagination"], none, "{page}");
+        assert_eq!(page["props"][list], json!([]));
+    }
+    redirect(
+        requester
+            .visit("GET", &format!("/requests?q=Item&page={MAX}"), Body::Empty)
+            .await,
+        "/requests?q=Item",
+    );
+    redirect(
+        approver
+            .visit("GET", &format!("/approvals?q=Item&page={MAX}"), Body::Empty)
+            .await,
+        "/approvals?q=Item",
+    );
+    redirect(
+        administrator
+            .visit("GET", &format!("/admin/audit?page={MAX}"), Body::Empty)
+            .await,
+        "/admin/audit",
+    );
+
+    let mut ids = Vec::new();
+    for index in 0..21 {
+        let id = create_request(&mut requester, &format!("Item {index:02}"), "Body").await;
+        mutate(
+            &mut requester,
+            "POST",
+            &format!("/requests/{id}/submit"),
+            json!({"revision": "1"}),
+        )
+        .await
+        .assert_status(303);
+        ids.push(id.to_string());
+    }
+    let newest_first: Vec<String> = ids.iter().rev().cloned().collect();
+
+    let page = requester
+        .visit("GET", "/requests?q=Item&status=SUBMITTED", Body::Empty)
+        .await
+        .page();
+    assert_eq!(
+        page["props"]["pagination"],
+        json!({"page": 1, "perPage": 20, "total": 21, "lastPage": 2})
+    );
+    let order: Vec<String> = listed(&page, "requests", "id")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(order, newest_first[..20]);
+    redirect(
+        requester
+            .visit(
+                "GET",
+                &format!("/requests?q=Item&status=SUBMITTED&page={MAX}"),
+                Body::Empty,
+            )
+            .await,
+        "/requests?q=Item&status=SUBMITTED&page=2",
+    );
+
+    let page = approver
+        .visit("GET", "/approvals?q=Item", Body::Empty)
+        .await
+        .page();
+    assert_eq!(
+        page["props"]["pagination"],
+        json!({"page": 1, "perPage": 20, "total": 21, "lastPage": 2})
+    );
+    let order: Vec<String> = listed(&page, "requests", "id")
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(order, ids[..20]);
+    let page = approver
+        .visit("GET", "/approvals?q=Item&page=2", Body::Empty)
+        .await
+        .page();
+    assert_eq!(listed(&page, "requests", "id").len(), 1);
+    redirect(
+        approver
+            .visit("GET", &format!("/approvals?q=Item&page={MAX}"), Body::Empty)
+            .await,
+        "/approvals?q=Item&page=2",
+    );
+
+    let page = administrator
+        .visit("GET", "/admin/audit", Body::Empty)
+        .await
+        .page();
+    assert_eq!(
+        page["props"]["pagination"],
+        json!({"page": 1, "perPage": 20, "total": 42, "lastPage": 3})
+    );
+    let entries = page["props"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 20);
+    let order: Vec<(String, i64)> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry["occurredAt"].as_str().unwrap().to_owned(),
+                entry["id"].as_str().unwrap().parse().unwrap(),
+            )
+        })
+        .collect();
+    let mut sorted = order.clone();
+    sorted.sort_by(|a, b| b.cmp(a));
+    assert_eq!(order, sorted, "newest audit records first");
+    redirect(
+        administrator
+            .visit("GET", &format!("/admin/audit?page={MAX}"), Body::Empty)
+            .await,
+        "/admin/audit?page=3",
+    );
+    let first = &ids[0];
+    redirect(
+        administrator
+            .visit(
+                "GET",
+                &format!("/admin/audit?requestId={first}&page={MAX}"),
+                Body::Empty,
+            )
+            .await,
+        &format!("/admin/audit?requestId={first}"),
+    );
+    administrator
+        .visit("GET", "/admin/audit?requestId=", Body::Empty)
+        .await
+        .assert_status(400);
+    for client in [&mut requester, &mut approver] {
+        client
+            .visit("GET", "/admin/audit", Body::Empty)
+            .await
+            .assert_status(403);
+    }
+    web.stop().await;
+}
+
 /// A string of supplementary plane characters, each of which is one Unicode
 /// scalar value and two UTF-16 code units, with surrounding spaces.
 fn wide(count: usize) -> String {
@@ -1021,6 +1412,94 @@ fn completion_events(log: &str, message: &str) -> Vec<BTreeMap<String, Value>> {
         .collect()
 }
 
+fn has_expected_http_completions(log: &str, ids: &[String]) -> bool {
+    let complete = log.rsplit_once('\n').map_or("", |(lines, _)| lines);
+    let events = completion_events(complete, "HTTP request completed.");
+    ids.iter().all(|id| {
+        events
+            .iter()
+            .any(|event| event.get("correlation_id").and_then(Value::as_str) == Some(id.as_str()))
+    })
+}
+
+#[test]
+fn completion_wait_requires_matching_completion_events() {
+    let ids = vec!["request-a".to_owned(), "request-b".to_owned()];
+    let text_completion = |id: &str| {
+        format!(
+            "2026-12-10T00:00:00.000000Z  INFO reference::http: HTTP request completed. \
+             correlation_id=\"{id}\" operation=\"http.request\" method=\"GET\" status=200 \
+             result=\"completed\" duration_ms=3\n"
+        )
+    };
+    let text_other = |id: &str| {
+        format!(
+            "2026-12-10T00:00:00.000000Z  WARN reference::http: Readiness check failed. \
+             correlation_id=\"{id}\" operation=\"http.readiness\"\n"
+        )
+    };
+    let json_completion = |id: &str| {
+        format!(
+            "{}\n",
+            json!({
+                "timestamp": "2026-12-10T00:00:00.000000Z",
+                "level": "INFO",
+                "message": "HTTP request completed.",
+                "fields": {
+                    "correlation_id": id,
+                    "operation": "http.request",
+                    "method": "GET",
+                    "status": 200,
+                    "result": "completed",
+                    "duration_ms": 3,
+                },
+            })
+        )
+    };
+    let json_other = |id: &str| {
+        format!(
+            "{}\n",
+            json!({
+                "timestamp": "2026-12-10T00:00:00.000000Z",
+                "level": "WARN",
+                "message": "Readiness check failed.",
+                "fields": { "correlation_id": id, "operation": "http.readiness" },
+            })
+        )
+    };
+
+    for (completion, other) in [
+        (
+            &text_completion as &dyn Fn(&str) -> String,
+            &text_other as &dyn Fn(&str) -> String,
+        ),
+        (&json_completion, &json_other),
+    ] {
+        // Ordinary lines that mention both IDs don't satisfy the wait.
+        let log = other("request-a") + &other("request-b");
+        assert!(!has_expected_http_completions(&log, &ids), "{log}");
+
+        // One completion and an ordinary line for the other ID don't either.
+        let log = completion("request-a") + &other("request-b");
+        assert!(!has_expected_http_completions(&log, &ids), "{log}");
+
+        // A completion for an unrelated ID doesn't stand in for a missing one.
+        let log = completion("request-a") + &completion("request-c");
+        assert!(!has_expected_http_completions(&log, &ids), "{log}");
+
+        // An unterminated final line isn't a complete event yet.
+        let log = completion("request-a") + completion("request-b").trim_end_matches('\n');
+        assert!(!has_expected_http_completions(&log, &ids), "{log}");
+
+        // Both completions, among other lines, end the wait.
+        let log = other("request-b")
+            + &completion("request-b")
+            + &other("request-a")
+            + &completion("request-a");
+        assert!(has_expected_http_completions(&log, &ids), "{log}");
+    }
+}
+
 /// The `name=value` fields that follow the message on a native text line.
 /// Quoted values are strings and bare numbers are numbers.
 fn text_fields(text: &str) -> BTreeMap<String, Value> {
@@ -1163,11 +1642,10 @@ async fn http_completion_logs_correlate_with_responses() {
             })
             .collect();
         let read = || std::fs::read_to_string(&stderr).unwrap();
-        let last = ids.last().unwrap().clone();
         assert!(
             eventually(Duration::from_secs(10), || {
-                let last = last.clone();
-                async move { read().contains(&last) }
+                let complete = has_expected_http_completions(&read(), &ids);
+                async move { complete }
             })
             .await,
             "{}",
