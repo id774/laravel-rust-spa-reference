@@ -9,6 +9,9 @@
 // Test:
 // npm run test
 //
+// Requirements:
+// Node.js 24.23.0 and npm 11.21.3. Install the locked dependencies with npm ci.
+//
 // Author: id774 (More info: https://id774.net)
 // Source Code: https://github.com/id774/laravel-rust-spa-reference
 // License: The GPL version 3, or LGPL version 3 (Dual License).
