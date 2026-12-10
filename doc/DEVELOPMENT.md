@@ -137,7 +137,7 @@ A host-side Rust build does not replace the already running container image.
 Inspect the process logs while exercising the application:
 
 ```sh
-docker compose --file compose.demo.yaml logs --tail=100 web worker scheduler
+docker compose --project-name reference-demo --file compose.demo.yaml logs --tail=100 web worker scheduler
 ```
 
 When inspecting a migration, use the dedicated test databases or the demo.

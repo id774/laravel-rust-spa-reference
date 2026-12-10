@@ -332,8 +332,8 @@ those volumes and is intended only for a disposable demo.
 For an explicit command against a running demo, select its Compose definition:
 
 ```sh
-docker compose --file compose.demo.yaml run --rm --no-deps tool reference:check
-docker compose --file compose.demo.yaml run --rm --no-deps tool reference:notification-status
+docker compose --project-name reference-demo --file compose.demo.yaml run --rm --no-deps tool reference:check
+docker compose --project-name reference-demo --file compose.demo.yaml run --rm --no-deps tool reference:notification-status
 ./scripts/demo.sh deliveries
 ```
 
