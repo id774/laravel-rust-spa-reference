@@ -4,6 +4,14 @@
 // Starts the Inertia React application, resolves page components under
 // resources/js/pages, and loads the shared stylesheet.
 //
+// Build / Run:
+// npm run build
+// The Laravel Rust web server serves the built frontend assets.
+//
+// Requirements:
+// Node.js 24.23.0 and npm 11.21.3. Install the locked dependencies with npm ci.
+// The running Laravel Rust application is required for the browser workflow.
+//
 // Author: id774 (More info: https://id774.net)
 // Source Code: https://github.com/id774/laravel-rust-spa-reference
 // License: The GPL version 3, or LGPL version 3 (Dual License).

@@ -11,8 +11,11 @@
 // TEST_DATABASE_URL=postgres://... cargo test --locked --test sign_in
 //
 // Requirements:
-// A PostgreSQL 17 server that the test account may create databases on, and
-// a Linux loopback interface that accepts 127.0.0.0/8 source addresses.
+// Rust 1.99.0 with Cargo and a PostgreSQL 17 server on which the test
+// account can create and remove databases. Build the frontend assets as
+// described in doc/DEVELOPMENT.md section 6 before running the tests.
+// A Linux loopback interface that accepts 127.0.0.0/8 source addresses
+// is also required.
 //
 // Author: id774 (More info: https://id774.net)
 // Source Code: https://github.com/id774/laravel-rust-spa-reference
