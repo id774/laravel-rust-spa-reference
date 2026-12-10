@@ -219,8 +219,8 @@ If port 8000 is occupied, identify the process or another demo using it. Stop
 only an instance you intend to stop. Inspect container state and logs:
 
 ```sh
-docker compose --file compose.demo.yaml ps
-docker compose --file compose.demo.yaml logs --tail=100 web worker scheduler postgres
+docker compose --project-name reference-demo --file compose.demo.yaml ps
+docker compose --project-name reference-demo --file compose.demo.yaml logs --tail=100 web worker scheduler postgres
 ```
 
 A readiness failure can result from database access, unapplied migrations,
