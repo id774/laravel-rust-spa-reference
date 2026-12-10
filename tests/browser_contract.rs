@@ -668,6 +668,18 @@ async fn lists_search_filter_and_paginate_the_authorized_collection() {
             .await
             .assert_status(400);
     }
+
+    // An explicitly empty request filter is invalid rather than omitted.
+    let before = business_records(&instance).await;
+    let response = administrator
+        .visit("GET", "/admin/audit?requestId=", Body::Empty)
+        .await;
+    response.assert_status(400);
+    let page = response.page();
+    assert_eq!(page["component"], "Error");
+    assert_eq!(page["props"]["status"], 400);
+    assert!(page["props"].get("entries").is_none(), "{page}");
+    assert_eq!(business_records(&instance).await, before);
 }
 
 /// The rows of the requests, audit records, and notification intents, in a
@@ -1228,4 +1240,156 @@ async fn http_completion_logs_correlate_with_responses() {
             assert!(!output.contains(&canary), "{canary:?} leaked: {output}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn title_filters_preserve_stored_text_and_reject_nulls() {
+    let instance = deployment().await;
+    let web = instance.web().await;
+    let mut requester = signed_in(&instance, &web, REQUESTER).await;
+    let mut approver = signed_in(&instance, &web, APPROVER).await;
+    let target = create_request(&mut requester, "Alpha\nBeta\tGamma", "Description").await;
+    let other = create_request(&mut requester, "Unrelated request", "Description").await;
+    for id in [target, other] {
+        mutate(
+            &mut requester,
+            "POST",
+            &format!("/requests/{id}/submit"),
+            json!({ "revision": "1" }),
+        )
+        .await
+        .assert_status(303);
+    }
+    let before = business_records(&instance).await;
+
+    for (client, path) in [(&mut requester, "/requests"), (&mut approver, "/approvals")] {
+        // Inner line feeds and tabs match the stored title literally, with or
+        // without surrounding whitespace.
+        for term in ["Alpha\nBeta", "Beta\tGamma"] {
+            for value in [term.to_owned(), format!("  {term} \t")] {
+                let response = client
+                    .visit("GET", &format!("{path}?q={}", query(&value)), Body::Empty)
+                    .await;
+                response.assert_status(200);
+                let page = response.page();
+                assert_eq!(page["props"]["filters"]["q"], term, "{path} {value:?}");
+                assert_eq!(page["props"]["pagination"]["total"], 1, "{path} {value:?}");
+                let ids: Vec<&str> = page["props"]["requests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|request| request["id"].as_str().unwrap())
+                    .collect();
+                assert_eq!(ids, vec![target.to_string()], "{path} {value:?}");
+            }
+        }
+
+        // A literal percent sign matches nothing.
+        let response = client
+            .visit("GET", &format!("{path}?q={}", query("Alpha%")), Body::Empty)
+            .await;
+        response.assert_status(200);
+        assert_eq!(response.page()["props"]["pagination"]["total"], 0);
+
+        // A null character is an invalid query.
+        let response = client
+            .visit(
+                "GET",
+                &format!("{path}?q={}", query("Alpha\0Beta")),
+                Body::Empty,
+            )
+            .await;
+        response.assert_status(400);
+        let page = response.page();
+        assert_eq!(page["component"], "Error");
+        assert_eq!(page["props"]["status"], 400);
+        assert!(page["props"].get("requests").is_none(), "{page}");
+        assert_eq!(business_records(&instance).await, before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn validation_redirect_does_not_authorize_a_stale_edit() {
+    let instance = deployment().await;
+    let web = instance.web().await;
+    let mut first = signed_in(&instance, &web, REQUESTER).await;
+    let mut second = signed_in(&instance, &web, REQUESTER).await;
+    let id = create_request(&mut first, "Original title", "Original description").await;
+    let edit = format!("/requests/{id}/edit");
+    for client in [&mut first, &mut second] {
+        let page = client.visit("GET", &edit, Body::Empty).await.page();
+        assert_eq!(page["props"]["request"]["revision"], "1");
+    }
+
+    // Another session updates the draft first.
+    let response = mutate(
+        &mut second,
+        "PATCH",
+        &format!("/requests/{id}"),
+        json!({"title": "Remote title", "description": "Remote description", "revision": "1"}),
+    )
+    .await;
+    response.assert_status(303);
+    assert_eq!(
+        detail(&mut second, id).await["props"]["request"]["revision"],
+        "2"
+    );
+    let updated = business_records(&instance).await;
+
+    // The stale form fails validation and returns to the edit page, whose
+    // properties now carry the newer revision.
+    let response = mutate(
+        &mut first,
+        "PATCH",
+        &format!("/requests/{id}"),
+        json!({"title": "Local title", "description": "", "revision": "1"}),
+    )
+    .await;
+    response.assert_status(303);
+    assert_eq!(response.location(), edit);
+    let page = first.visit("GET", &edit, Body::Empty).await.page();
+    assert!(page["props"]["errors"]["description"].is_string(), "{page}");
+    assert_eq!(page["props"]["request"]["revision"], "2");
+    assert_eq!(business_records(&instance).await, updated);
+
+    // Resubmitting the corrected input with its original revision conflicts
+    // and keeps the intervening update.
+    let response = mutate(
+        &mut first,
+        "PATCH",
+        &format!("/requests/{id}"),
+        json!({"title": "Local title", "description": "Corrected description", "revision": "1"}),
+    )
+    .await;
+    response.assert_status(303);
+    assert_eq!(response.location(), format!("/requests/{id}"));
+    conflict(&feedback(&mut first, &format!("/requests/{id}")).await, id);
+    let shown = detail(&mut first, id).await;
+    assert_eq!(shown["props"]["request"]["title"], "Remote title");
+    assert_eq!(
+        shown["props"]["request"]["description"],
+        "Remote description"
+    );
+    assert_eq!(shown["props"]["request"]["revision"], "2");
+    assert_eq!(business_records(&instance).await, updated);
+
+    // A fresh edit based on the current revision succeeds.
+    let page = first.visit("GET", &edit, Body::Empty).await.page();
+    assert_eq!(page["props"]["request"]["revision"], "2");
+    let edits = format!(
+        "SELECT count(*) FROM audit_records WHERE request_id = {id} AND operation = 'DRAFT_UPDATED'"
+    );
+    let before_edit = instance.db.count(&edits).await;
+    mutate(
+        &mut first,
+        "PATCH",
+        &format!("/requests/{id}"),
+        json!({"title": "Local title", "description": "Corrected description", "revision": "2"}),
+    )
+    .await
+    .assert_status(303);
+    let shown = detail(&mut first, id).await;
+    assert_eq!(shown["props"]["request"]["revision"], "3");
+    assert_eq!(shown["props"]["request"]["title"], "Local title");
+    assert_eq!(instance.db.count(&edits).await, before_edit + 1);
 }

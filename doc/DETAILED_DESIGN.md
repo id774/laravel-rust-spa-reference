@@ -233,10 +233,10 @@ represent business conflicts.
 | `description` | Required string, trim surrounding whitespace, 1 to 4000 Unicode scalar values |
 | `revision` | Required positive decimal integer in the signed 64-bit range |
 | `reason` | Required for rejection, trim surrounding whitespace, 1 to 1000 Unicode scalar values |
-| `q` | Optional string, trim surrounding whitespace, at most 120 Unicode scalar values, empty means no title filter |
+| `q` | Optional string, trim surrounding whitespace, at most 120 Unicode scalar values, no U+0000. An absent or empty value means no title filter |
 | `status` | Optional single value `DRAFT`, `SUBMITTED`, `APPROVED`, or `REJECTED`. Absence or an empty value means all states available to the caller |
 | `page` | Optional positive integer, default 1 |
-| `requestId` audit filter | Optional positive decimal integer in the signed 64-bit range identifying an existing request |
+| `requestId` audit filter | Optional positive decimal integer in the signed 64-bit range identifying an existing request. An empty value is invalid when supplied |
 | `file` | One multipart file satisfying section 8 |
 
 Reject invalid values and duplicate values for scalar fields. Validate all
@@ -248,10 +248,15 @@ SQL wildcard characters so that it represents a literal case-insensitive
 substring. Do not construct SQL from user input.
 
 Reject U+0000 in the title, description, and rejection reason as a field
-validation error before writing to PostgreSQL. Browser controls must accept
-all strings within the server's trimmed Unicode scalar value limits. Do not
-truncate input or apply a UTF-16 code unit limit to these fields or the title
-filter.
+validation error before writing to PostgreSQL. Reject U+0000 in the title
+filter as an invalid query. Other characters allowed in stored titles are
+also allowed in the title filter. Browser controls must accept strings
+within the server's trimmed Unicode scalar value limits, subject to the
+standard normalization of line endings to LF in browser text areas. Use
+text areas for the title and title filter so that line feeds are preserved.
+Do not truncate input or apply a UTF-16 code unit limit to these fields or
+the title filter. The server retains its input validation and trimming rules
+for direct HTTP requests.
 
 ### 4.3 Page data and presentation
 
@@ -418,6 +423,13 @@ failed check, affected-row mismatch, or database error must not leave a partial
 business change. The normal request mutation never automatically retries a stale
 revision. A retry due to a transient database failure must not occur after an
 uncertain commit.
+
+The edit form retains the revision associated with its initial title and
+description. A validation redirect may refresh the page properties while
+preserving the user's input. Do not replace the retained revision with the
+new page revision in that case. The next valid submission must conflict if
+another operation has advanced the stored revision. Opening a fresh edit
+page initializes the form from the newly loaded request.
 
 Use the framework's transaction facility and its transaction-bound query or
 model operations. Use parameterized PostgreSQL SQL through the same connection

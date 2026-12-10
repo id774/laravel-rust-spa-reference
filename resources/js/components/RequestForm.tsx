@@ -15,7 +15,7 @@
 
 import type { FormEvent } from 'react';
 
-import { SubmitButton, TextAreaField, TextField } from './Fields';
+import { SubmitButton, TextAreaField } from './Fields';
 
 interface Props {
   data: { title: string; description: string };
@@ -34,11 +34,12 @@ export function RequestForm({ data, errors, processing, submitLabel, onChange, o
 
   return (
     <form onSubmit={submit} className="max-w-2xl" noValidate>
-      <TextField
+      <TextAreaField
         name="title"
         label="Title"
         value={data.title}
         error={errors.title}
+        rows={2}
         onChange={(value) => onChange('title', value)}
       />
       <TextAreaField

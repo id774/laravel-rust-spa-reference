@@ -518,7 +518,7 @@ impl Query {
     /// Fails when the filter is repeated or longer than 120 characters.
     pub fn q(&self) -> Result<String, InvalidQuery> {
         let q = self.single("q")?.unwrap_or_default().trim().to_owned();
-        if q.chars().count() > 120 || q.chars().any(char::is_control) {
+        if q.chars().count() > 120 || q.contains('\0') {
             return Err(InvalidQuery);
         }
         Ok(q)
@@ -557,7 +557,7 @@ impl Query {
     /// Fails when the parameter is repeated or not a positive integer.
     pub fn id(&self, name: &str) -> Result<Option<i64>, InvalidQuery> {
         match self.single(name)? {
-            None | Some("") => Ok(None),
+            None => Ok(None),
             Some(value) => positive_id(value).map(Some).ok_or(InvalidQuery),
         }
     }
@@ -682,5 +682,68 @@ Content-Disposition: form-data; name=\"file\"; filename=\"a.pdf\"\r\n\r\n%PDF-1\
                 MalformedMultipart
             );
         }
+    }
+
+    #[test]
+    fn query_filters_preserve_valid_characters_and_reject_invalid_values() {
+        let query = |pairs: &[(&str, &str)]| {
+            let mut map = BTreeMap::<String, Vec<String>>::new();
+            for (name, value) in pairs {
+                map.entry((*name).to_owned())
+                    .or_default()
+                    .push((*value).to_owned());
+            }
+            Query(map)
+        };
+
+        // The title filter keeps every valid inner character and trims only
+        // the surrounding whitespace.
+        assert_eq!(query(&[]).q().unwrap(), "");
+        assert_eq!(query(&[("q", "")]).q().unwrap(), "");
+        assert_eq!(query(&[("q", "  Alpha  ")]).q().unwrap(), "Alpha");
+        for value in ["A\nB", "A\tB", "A\rB", "A\u{0085}B", "\u{FEFF}A"] {
+            assert_eq!(query(&[("q", value)]).q().unwrap(), value, "{value:?}");
+        }
+        let longest = format!("  {}  ", "\u{20BB7}".repeat(120));
+        assert_eq!(
+            query(&[("q", &longest)]).q().unwrap(),
+            "\u{20BB7}".repeat(120)
+        );
+        let too_long = "\u{20BB7}".repeat(121);
+        for pairs in [
+            vec![("q", too_long.as_str())],
+            vec![("q", "A\0B")],
+            vec![("q", "a"), ("q", "b")],
+        ] {
+            assert!(query(&pairs).q().is_err(), "{pairs:?}");
+        }
+
+        // The audit request filter is either omitted or a positive ID.
+        assert_eq!(query(&[]).id("requestId").unwrap(), None);
+        assert_eq!(
+            query(&[("requestId", "1")]).id("requestId").unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            query(&[("requestId", "9223372036854775807")])
+                .id("requestId")
+                .unwrap(),
+            Some(i64::MAX)
+        );
+        for pairs in [
+            vec![("requestId", "")],
+            vec![("requestId", "0")],
+            vec![("requestId", "-1")],
+            vec![("requestId", "+1")],
+            vec![("requestId", "9223372036854775808")],
+            vec![("requestId", "x")],
+            vec![("requestId", "1"), ("requestId", "2")],
+        ] {
+            assert!(query(&pairs).id("requestId").is_err(), "{pairs:?}");
+        }
+
+        // An empty or omitted state filter still includes every state.
+        assert_eq!(query(&[]).status().unwrap(), None);
+        assert_eq!(query(&[("status", "")]).status().unwrap(), None);
     }
 }

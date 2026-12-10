@@ -20,10 +20,13 @@ import { RequestForm } from '../../components/RequestForm';
 import type { RequestDetail } from '../../types';
 
 export default function Edit({ request }: { request: RequestDetail }) {
-  const form = useForm({ title: request.title, description: request.description });
+  const form = useForm({
+    title: request.title,
+    description: request.description,
+    revision: request.revision,
+  });
 
   function save() {
-    form.transform((data) => ({ ...data, revision: request.revision }));
     form.patch(`/requests/${request.id}`);
   }
 

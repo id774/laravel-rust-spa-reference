@@ -35,10 +35,13 @@ export default function Index({ requests, pagination, filters }: Props) {
 
   function search(event: FormEvent) {
     event.preventDefault();
-    router.visit(listUrl('/approvals', { q: q.trim() }), {
-      onStart: () => setProcessing(true),
-      onFinish: () => setProcessing(false),
-    });
+    router.visit(
+      listUrl('/approvals', { q: q.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '') }),
+      {
+        onStart: () => setProcessing(true),
+        onFinish: () => setProcessing(false),
+      },
+    );
   }
 
   return (
@@ -48,10 +51,10 @@ export default function Index({ requests, pagination, filters }: Props) {
           <label htmlFor="q" className="block font-medium">
             Title contains
           </label>
-          <input
+          <textarea
             id="q"
             name="q"
-            type="search"
+            rows={2}
             value={q}
             onChange={(event) => setQ(event.target.value)}
             className="rounded border border-slate-500 px-2 py-1"
