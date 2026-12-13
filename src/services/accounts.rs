@@ -293,7 +293,7 @@ pub async fn check_invariants(mode: Mode) -> laravel::Result<()> {
     } else {
         Err(laravel::Error::msg(format!(
             "the account invariants are not satisfied: {}",
-            problems.join("; ")
+            problems.join(", ")
         )))
     }
 }
